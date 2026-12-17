@@ -191,7 +191,7 @@ function useCachedLists() {
 async function loadProfiles() {
   const [pr, pu] = await Promise.all([
     sb.from('profiles').select('id, username, color, created_at').order('username'),
-    sb.from('pubs').select('id, name, created_by').order('name'),
+    sb.from('pubs').select('id, name, created_by, lat, lng').order('name'),
   ]);
   if (pr.error) throw pr.error;
   if (pu.error) throw pu.error;
@@ -528,11 +528,98 @@ function setCurrentPub(id) {
   if (id) lsSet('pub-recent', [id, ...(lsGet('pub-recent', []) || []).filter((x) => x !== id)].slice(0, 12));
 }
 
-async function createPub(name) {
+/* ---------- Standort ---------- */
+const hasGeo = 'geolocation' in navigator;
+async function geoPermission() {
+  try { return (await navigator.permissions?.query({ name: 'geolocation' }))?.state || 'unknown'; } catch { return 'unknown'; }
+}
+function getPosition({ timeout = 9000, maximumAge = 120000 } = {}) {
+  if (!hasGeo) return Promise.reject(new Error('Standort nicht verfügbar'));
+  return new Promise((res, rej) => navigator.geolocation.getCurrentPosition(
+    (p) => { state.lastPos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, at: Date.now() }; res(state.lastPos); },
+    (e) => rej(new Error(e.code === 1 ? 'Standort-Zugriff nicht erlaubt (in den Browser-Einstellungen freigeben).' : 'Standort konnte nicht ermittelt werden.')),
+    { enableHighAccuracy: true, timeout, maximumAge }));
+}
+function distM(a, b) {
+  const R = 6371e3, rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad, dLng = (b.lng - a.lng) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+const fmtDist = (m) => (m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} m` : `${fmtNum(m / 1000, m < 10000 ? 1 : 0)} km`);
+const hasLoc = (p) => p && p.lat != null && p.lng != null;
+function nearestPub(pos, maxM = 150) {
+  let best = null;
+  for (const p of state.pubs.values()) {
+    if (!hasLoc(p)) continue;
+    const d = distM(pos, p);
+    if (!best || d < best.d) best = { pub: p, d };
+  }
+  return best && best.d <= Math.max(maxM, Math.min(pos.acc || 0, 300) + 40) ? best : null;
+}
+function mapsLink(p) {
+  return isIOS()
+    ? `https://maps.apple.com/?q=${encodeURIComponent(p.name)}&ll=${p.lat},${p.lng}`
+    : `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lng}`;
+}
+
+/* ---------- Karte (Leaflet + OpenStreetMap/CARTO) ---------- */
+let leafletP;
+function loadLeaflet() {
+  if (window.L) return Promise.resolve(window.L);
+  return (leafletP ||= new Promise((res, rej) => {
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
+    document.head.append(css);
+    const js = document.createElement('script');
+    js.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
+    js.onload = () => res(window.L);
+    js.onerror = () => { leafletP = null; rej(new Error('Karte konnte nicht geladen werden.')); };
+    document.head.append(js);
+  }));
+}
+
+async function renderMap(el, points, { zoom = 16, me = null } = {}) {
+  try {
+    const L = await loadLeaflet();
+    if (!el.isConnected) return null;
+    const map = L.map(el, { zoomControl: false, scrollWheelZoom: false, attributionControl: true });
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · © <a href="https://carto.com/attributions">CARTO</a>',
+      subdomains: 'abcd', maxZoom: 19,
+    }).addTo(map);
+    const latlngs = [];
+    for (const pt of points) {
+      const icon = L.divIcon({
+        className: 'map-pin-wrap',
+        html: `<span class="map-pin ${pt.hot ? 'hot' : ''}">${pt.count != null ? `<b>${pt.count}</b>` : ''}<i></i></span>`,
+        iconSize: [34, 44], iconAnchor: [17, 42],
+      });
+      const m = L.marker([pt.lat, pt.lng], { icon, title: pt.name }).addTo(map);
+      if (pt.href) m.on('click', () => { location.hash = pt.href; });
+      latlngs.push([pt.lat, pt.lng]);
+    }
+    if (me) {
+      L.circleMarker([me.lat, me.lng], { radius: 7, color: '#efe3c8', weight: 2, fillColor: '#6fa8e4', fillOpacity: 1 }).addTo(map);
+      latlngs.push([me.lat, me.lng]);
+    }
+    if (latlngs.length > 1) map.fitBounds(latlngs, { padding: [36, 36], maxZoom: 17 });
+    else if (latlngs.length) map.setView(latlngs[0], zoom);
+    setTimeout(() => map.invalidateSize(), 60);
+    return map;
+  } catch (e) {
+    el.innerHTML = `<p class="muted small map-fail">${esc(errMsg(e))}</p>`;
+    return null;
+  }
+}
+
+async function createPub(name, pos = null) {
   const clean = name.trim().replace(/\s+/g, ' ');
   const existing = [...state.pubs.values()].find((p) => p.name.toLowerCase() === clean.toLowerCase());
   if (existing) return existing;
-  const { data, error } = await sb.from('pubs').insert({ name: clean, created_by: state.me.id }).select().single();
+  const row = { name: clean, created_by: state.me.id, ...(pos ? { lat: pos.lat, lng: pos.lng } : {}) };
+  const { data, error } = await sb.from('pubs').insert(row).select().single();
   if (error) {
     if (error.code === '23505') { await loadProfiles(); const p = [...state.pubs.values()].find((x) => x.name.toLowerCase() === clean.toLowerCase()); if (p) return p; }
     throw error;
@@ -542,37 +629,70 @@ async function createPub(name) {
   return data;
 }
 
+async function updatePub(id, fields) {
+  const { data, error } = await sb.from('pubs').update(fields).eq('id', id).select().single();
+  if (error) throw error;
+  state.pubs.set(data.id, data);
+  lsSet('cache:pubs', [...state.pubs.values()]);
+  return data;
+}
+
 function openPubPicker({ title = 'Wo bist du?', selectedId = null, onSelect }) {
   const recent = lsGet('pub-recent', []) || [];
   const offline = navigator.onLine === false || state.offlineOnly;
+  let pos = state.lastPos && Date.now() - state.lastPos.at < 5 * 60e3 ? state.lastPos : null;
   const m = openModal(`
     <h2>${esc(title)}</h2>
     <div class="stack">
       <input name="q" placeholder="Pub suchen oder neu anlegen" autocomplete="off" autocapitalize="words">
+      ${hasGeo ? `<button type="button" class="chip near" id="pk-near">${ICON.pin}<span>${pos ? 'Nach Entfernung sortiert' : 'In der Nähe suchen'}</span></button>` : ''}
       <ul class="pub-list" id="pub-list"></ul>
       <button type="button" class="btn ghost" data-close>Abbrechen</button>
     </div>`);
   const $q = m.el.querySelector('[name=q]');
   const $list = m.el.querySelector('#pub-list');
+  const $near = m.el.querySelector('#pk-near');
 
   const render = () => {
     const q = $q.value.trim().toLowerCase();
     const all = [...state.pubs.values()]
       .filter((p) => !q || p.name.toLowerCase().includes(q))
+      .map((p) => ({ p, d: pos && hasLoc(p) ? distM(pos, p) : null }))
       .sort((a, b) => {
-        const ra = recent.indexOf(a.id), rb = recent.indexOf(b.id);
+        if (pos && (a.d != null || b.d != null)) return (a.d ?? Infinity) - (b.d ?? Infinity);
+        const ra = recent.indexOf(a.p.id), rb = recent.indexOf(b.p.id);
         if (ra !== rb) return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb);
-        return a.name.localeCompare(b.name, 'de');
+        return a.p.name.localeCompare(b.p.name, 'de');
       });
-    const exact = all.some((p) => p.name.toLowerCase() === q);
+    const exact = all.some(({ p }) => p.name.toLowerCase() === q);
     $list.innerHTML = `
-      ${q && !exact ? `<li><button class="pub-opt add" data-new>${offline ? 'Neue Pubs brauchen Verbindung' : `+ „${esc($q.value.trim())}“ anlegen`}</button></li>` : ''}
-      ${all.map((p) => `<li><button class="pub-opt ${p.id === selectedId ? 'on' : ''}" data-id="${p.id}">${ICON.pin}<span>${esc(p.name)}</span></button></li>`).join('')}
+      ${q && !exact ? `<li class="pub-new">
+        <button class="pub-opt add" data-new>${offline ? 'Neue Pubs brauchen Verbindung' : `+ „${esc($q.value.trim())}“ anlegen`}</button>
+        ${hasGeo && !offline ? '<label class="check"><input type="checkbox" name="geo" checked> Mein aktueller Standort ist der Pub</label>' : ''}
+      </li>` : ''}
+      ${all.map(({ p, d }) => `<li><button class="pub-opt ${p.id === selectedId ? 'on' : ''}" data-id="${p.id}">${ICON.pin}<span>${esc(p.name)}</span>${d != null ? `<small>${fmtDist(d)}</small>` : ''}</button></li>`).join('')}
       ${!q ? `<li><button class="pub-opt none ${!selectedId ? 'on' : ''}" data-none>Kein Pub</button></li>` : ''}
       ${!all.length && !q ? '<li class="muted small">Noch keine Pubs – tipp oben den Namen ein.</li>' : ''}`;
   };
+
+  const locate = async () => {
+    if (!$near) return;
+    $near.disabled = true;
+    $near.querySelector('span').textContent = 'Suche Standort …';
+    try {
+      pos = await getPosition();
+      $near.querySelector('span').textContent = 'Nach Entfernung sortiert';
+      render();
+    } catch (e) {
+      $near.querySelector('span').textContent = 'In der Nähe suchen';
+      toast(errMsg(e), { kind: 'error' });
+    } finally { $near.disabled = false; }
+  };
+
   render();
   $q.addEventListener('input', render);
+  $near?.addEventListener('click', locate);
+  if (hasGeo && !pos) geoPermission().then((st) => { if (st === 'granted' && m.el.isConnected) locate(); });
   setTimeout(() => $q.focus(), 250);
 
   $list.addEventListener('click', async (e) => {
@@ -584,7 +704,12 @@ function openPubPicker({ title = 'Wo bist du?', selectedId = null, onSelect }) {
         if (offline) return;
         if ($q.value.trim().length < 2) return toast('Name zu kurz', { kind: 'error' });
         b.disabled = true;
-        const p = await createPub($q.value);
+        let here = null;
+        if (m.el.querySelector('[name=geo]')?.checked) {
+          b.textContent = 'Speichere mit Standort …';
+          here = pos || (await getPosition().catch((err) => { toast(`${errMsg(err)} Pub wird ohne Standort angelegt.`, { kind: 'error' }); return null; }));
+        }
+        const p = await createPub($q.value, here);
         await onSelect(p.id);
         return m.close();
       }
@@ -592,6 +717,27 @@ function openPubPicker({ title = 'Wo bist du?', selectedId = null, onSelect }) {
       m.close();
     } catch (err) { b.disabled = false; fail(err); }
   });
+}
+
+// Vorschlag „Bist du im …?“ – nur wenn der Standort schon freigegeben ist
+async function suggestPub(alive) {
+  const slot = document.getElementById('pub-suggest');
+  if (!slot || currentPub() || !hasGeo || navigator.onLine === false) return;
+  if (![...state.pubs.values()].some(hasLoc)) return;
+  if (lsGet('pub-suggest-off') === dayKey(new Date())) return;
+  if ((await geoPermission()) !== 'granted') return;
+  let pos;
+  try { pos = await getPosition({ timeout: 8000, maximumAge: 60000 }); } catch { return; }
+  const near = nearestPub(pos);
+  if (!near || !alive() || !slot.isConnected) return;
+  slot.innerHTML = `<div class="card suggest">
+    <span class="attach-icon">${ICON.pin}</span>
+    <span class="sg-text">Bist du im <b>${esc(near.pub.name)}</b>?<small>${fmtDist(near.d)} entfernt</small></span>
+    <button class="btn primary sm" id="sg-yes">Ja</button>
+    <button class="icon-btn" id="sg-no" aria-label="Nein">${ICON.close}</button>
+  </div>`;
+  slot.querySelector('#sg-yes').onclick = () => chooseCurrentPub(near.pub.id);
+  slot.querySelector('#sg-no').onclick = () => { lsSet('pub-suggest-off', dayKey(new Date())); slot.innerHTML = ''; };
 }
 
 // Pub für den Abend wählen und den zuletzt dort bezahlten Preis übernehmen
@@ -612,13 +758,14 @@ async function chooseCurrentPub(id) {
 /* ============================================================
    Router
    ============================================================ */
-const routes = { track: viewTrack, feed: viewFeed, stats: viewStats, me: viewMe };
+const routes = { track: viewTrack, feed: viewFeed, stats: viewStats, me: viewMe, pub: viewPub };
 let routeToken = 0;
 
 function currentRoute() {
-  const name = location.hash.replace(/^#\/?/, '').split(/[?&]/)[0];
+  const name = location.hash.replace(/^#\/?/, '').split(/[/?&]/)[0];
   return routes[name] ? name : 'track';
 }
+const routeArg = () => location.hash.replace(/^#\/?/, '').split(/[?&]/)[0].split('/')[1] || null;
 
 function showChrome(on) {
   $tabbar.hidden = !on;
@@ -636,13 +783,14 @@ async function route({ quiet = false } = {}) {
 
   const name = currentRoute();
   showChrome(true);
-  $tabbar.querySelectorAll('a').forEach((a) => a.classList.toggle('active', a.dataset.tab === name));
+  const tab = name === 'pub' ? 'stats' : name;
+  $tabbar.querySelectorAll('a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
   if (!quiet) {
     $view.innerHTML = `<div class="loading">${pintSvg('spin')}</div>`;
     window.scrollTo(0, 0);
   }
   try {
-    await routes[name](alive);
+    await routes[name](alive, routeArg());
   } catch (e) {
     if (!alive()) return;
     console.error(e);
@@ -915,6 +1063,7 @@ async function viewTrack(alive) {
         <button class="chip ${pubId ? 'on' : ''}" id="pub">${ICON.pin}<span>${pubId ? esc(pubName(pubId)) : 'Pub wählen'}</span></button>
         <button class="chip" id="price"><span>${fmtEur(price)}</span><i aria-hidden="true">✎</i></button>
       </div>
+      <div id="pub-suggest"></div>
       <p class="hint">${offline ? 'Offline – Guinness werden gemerkt und später gesendet.' : `Ein Abend zählt bis ${ROLLOVER_H} Uhr früh.`}</p>
 
       ${canAttach ? `
@@ -937,7 +1086,7 @@ async function viewTrack(alive) {
           const p = prof(uid);
           const where = lastPub.get(uid);
           return `<li class="${uid === me.id ? 'me' : ''}">${avatar(p)}
-            <span class="name">${esc(p.username)}${where ? `<small>${ICON.pin}${esc(pubName(where))}</small>` : ''}</span>
+            <span class="name">${esc(p.username)}${where ? `<a class="pub-ref" href="#/pub/${where}">${ICON.pin}${esc(pubName(where))}</a>` : ''}</span>
             <span class="minis">${pintSvg().repeat(Math.min(c, 8))}${c > 8 ? '<em>+</em>' : ''}</span><b>${c}</b></li>`;
         }).join('')}</ul>` : '<p class="muted">Noch keiner. Mach den Anfang.</p>'}
       </section>
@@ -1021,6 +1170,8 @@ async function viewTrack(alive) {
     selectedId: pubId,
     onSelect: (id) => chooseCurrentPub(id),
   });
+
+  if (!offline) suggestPub(alive);
 }
 
 /* ============================================================
@@ -1033,7 +1184,7 @@ function postHtml(p) {
     <article class="post" data-id="${p.id}">
       <header>
         ${avatar(u)}
-        <div class="who"><b>${esc(u.username)}</b><span class="meta"><time datetime="${esc(p.drunk_at)}" title="${esc(fmtDateTime(p.drunk_at))}">${esc(ago(p.drunk_at))}</time>${p.pub_id ? ` · ${ICON.pin}${esc(pubName(p.pub_id))}` : ''}</span></div>
+        <div class="who"><b>${esc(u.username)}</b><span class="meta"><time datetime="${esc(p.drunk_at)}" title="${esc(fmtDateTime(p.drunk_at))}">${esc(ago(p.drunk_at))}</time>${p.pub_id ? ` · <a class="pub-ref" href="#/pub/${p.pub_id}">${ICON.pin}${esc(pubName(p.pub_id))}</a>` : ''}</span></div>
         ${mine ? `<button class="icon-btn" data-act="del" aria-label="Beitrag löschen">${ICON.trash}</button>` : ''}
       </header>
       <div class="photo" data-act="photo">
@@ -1410,9 +1561,10 @@ async function viewStats(alive) {
       ${s.pubList.length ? `
       <section class="card">
         <h3>Pubs <span class="muted small">${s.untagged ? `${s.untagged} ohne Pub` : ''}</span></h3>
+        ${s.pubList.some((p) => hasLoc(state.pubs.get(p.id))) ? '<div class="map" id="pubs-map"></div>' : ''}
         <ul class="pubstats">${s.pubList.slice(0, 8).map((p) => {
           const fav = [...p.users.entries()].sort((a, b) => b[1] - a[1])[0];
-          return `<li>
+          return `<li data-href="#/pub/${p.id}">
             <span class="pub-main"><span class="name">${esc(pubName(p.id))}</span>
               <span class="bar"><i style="width:${(p.count / topPub) * 100}%"></i></span>
               <small class="muted">Ø ${fmtEur(p.spent / p.count)} · am öftesten ${esc(prof(fav[0]).username)}</small></span>
@@ -1479,6 +1631,12 @@ async function viewStats(alive) {
   $view.querySelectorAll('[data-y]').forEach((b) => {
     b.onclick = () => { state.statsYear += Number(b.dataset.y); route(); };
   });
+  $view.querySelectorAll('.pubstats [data-href]').forEach((li) => { li.onclick = () => { location.hash = li.dataset.href; }; });
+  const $pm = document.getElementById('pubs-map');
+  if ($pm) {
+    const top = s.pubList[0]?.id;
+    renderMap($pm, s.pubList.map((p) => ({ ...state.pubs.get(p.id), count: p.count, hot: p.id === top, href: `#/pub/${p.id}` })).filter(hasLoc));
+  }
   document.getElementById('wrapped')?.addEventListener('click', () => openWrapped(y, rows));
 }
 
@@ -1797,6 +1955,99 @@ async function shareWrapped(w) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   toast('Bild gespeichert');
+}
+
+/* ============================================================
+   Ansicht: Pub
+   ============================================================ */
+async function viewPub(alive, arg) {
+  const id = Number(arg);
+  if (!state.pubs.has(id)) await loadProfiles();
+  const pub = state.pubs.get(id);
+  if (!pub) { $view.innerHTML = '<div class="card error-card"><h3>Pub nicht gefunden</h3><a class="btn" href="#/stats">Zur Statistik</a></div>'; return; }
+
+  const rows = await fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, price, photo_path').eq('pub_id', id).order('id'));
+  const photos = rows.filter((r) => r.photo_path).sort((a, b) => new Date(b.drunk_at) - new Date(a.drunk_at));
+  const ratings = photos.length ? await fetchRatings(photos.map((r) => r.id)) : [];
+  await ensureKnown(rows);
+  if (!alive()) return;
+
+  const year = new Date().getFullYear();
+  const sorted = [...rows].sort((a, b) => new Date(a.drunk_at) - new Date(b.drunk_at));
+  const first = sorted[0], last = sorted[sorted.length - 1];
+  const yearCount = rows.filter((r) => new Date(r.drunk_at).getFullYear() === year).length;
+  const nights = new Set(rows.map((r) => dayKey(r.drunk_at))).size;
+  const avg = rows.length ? sumPrice(rows) / rows.length : 0;
+  const regulars = new Map();
+  for (const r of rows) regulars.set(r.user_id, (regulars.get(r.user_id) || 0) + 1);
+  const board = [...regulars.entries()].sort((a, b) => b[1] - a[1]);
+  const lead = board[0]?.[1] || 1;
+  const gAvg = ratings.length ? avgOf(ratings) : null;
+  const isHere = currentPub() === id;
+  const loc = hasLoc(pub);
+  const myDist = loc && state.lastPos ? distM(state.lastPos, pub) : null;
+
+  $view.innerHTML = `
+    <section class="pubpage">
+      <button class="back" id="back">‹ Zurück</button>
+      <h1 class="page-title">${esc(pub.name)}</h1>
+      <p class="muted small">${rows.length ? `Erstes Guinness ${fmtShortDate(first.drunk_at)}${first && new Date(first.drunk_at).getFullYear() !== year ? ` ${new Date(first.drunk_at).getFullYear()}` : ''} · zuletzt ${ago(last.drunk_at)}` : 'Hier wurde noch kein Guinness eingetragen.'}${myDist != null ? ` · ${fmtDist(myDist)} entfernt` : ''}</p>
+
+      ${loc ? '<div class="map big" id="pub-map"></div>' : `
+        <div class="card nomap">${ICON.pin}<span><b>Noch kein Standort</b><small>Bist du gerade dort? Dann speichere ihn mit einem Tipp.</small></span></div>`}
+      <div class="row pub-actions">
+        ${hasGeo ? `<button class="btn ${loc ? 'ghost' : 'primary'} sm" id="set-loc">${ICON.pin}<span>${loc ? 'Standort neu' : 'Standort hier setzen'}</span></button>` : ''}
+        ${loc ? `<a class="btn ghost sm" href="${mapsLink(pub)}" target="_blank" rel="noopener">In Karten öffnen</a>` : ''}
+      </div>
+      <button class="btn ${isHere ? 'ghost' : 'primary'}" id="here">${isHere ? '✓ Heute dein Pub' : 'Ich bin heute hier'}</button>
+
+      <div class="kpis">
+        <div class="kpi"><b>${rows.length}</b><span>Guinness gesamt</span></div>
+        <div class="kpi"><b>${yearCount}</b><span>in ${year}</span></div>
+        <div class="kpi"><b>${rows.length ? fmtEur(avg) : '–'}</b><span>Ø Preis</span></div>
+        <div class="kpi"><b>${last ? fmtEur(last.price) : '–'}</b><span>zuletzt bezahlt</span></div>
+        <div class="kpi"><b>${nights}</b><span>Abende</span></div>
+        <div class="kpi"><b>${gAvg != null ? `${fmtScore(gAvg)} ★` : '–'}</b><span>Split the G</span></div>
+      </div>
+
+      ${board.length ? `<section class="card">
+        <h3>Stammgäste</h3>
+        <ol class="ranking">${board.map(([uid, c], i) => {
+          const p = prof(uid);
+          return `<li class="${uid === state.me.id ? 'me' : ''}"><span class="pos">${['🥇', '🥈', '🥉'][i] || i + 1}</span>${avatar(p)}
+            <span class="rank-main"><span class="name">${esc(p.username)}</span><span class="bar"><i style="width:${(c / lead) * 100}%; --c:${safeColor(p.color)}"></i></span></span><b>${c}</b></li>`;
+        }).join('')}</ol>
+      </section>` : ''}
+
+      ${photos.length ? `<section class="card">
+        <h3>Fotos <span class="muted small">${photos.length}</span></h3>
+        <div class="photo-grid">${photos.slice(0, 12).map((r) => `<a href="${esc(photoUrl(r.photo_path))}" target="_blank" rel="noopener"><img src="${esc(photoUrl(r.photo_path))}" alt="" loading="lazy"></a>`).join('')}</div>
+      </section>` : ''}
+
+      <button class="link" id="rename">Pub umbenennen</button>
+    </section>`;
+
+  document.getElementById('back').onclick = () => (history.length > 1 ? history.back() : (location.hash = '#/stats'));
+  if (loc) renderMap(document.getElementById('pub-map'), [{ ...pub, hot: true }], { zoom: 17, me: state.lastPos && Date.now() - state.lastPos.at < 10 * 60e3 ? state.lastPos : null });
+
+  document.getElementById('set-loc')?.addEventListener('click', async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    try {
+      const pos = await getPosition({ maximumAge: 0 });
+      if (pos.acc > 150 && !confirm(`Der Standort ist nur auf ca. ${Math.round(pos.acc)} m genau. Trotzdem speichern?`)) { b.disabled = false; return; }
+      await updatePub(id, { lat: pos.lat, lng: pos.lng });
+      toast(`📍 Standort für ${pub.name} gespeichert`);
+      rerender();
+    } catch (err) { b.disabled = false; fail(err); }
+  });
+  document.getElementById('here').onclick = () => { if (!isHere) chooseCurrentPub(id); };
+  document.getElementById('rename').onclick = async () => {
+    const name = prompt('Neuer Name für den Pub', pub.name);
+    if (!name || name.trim() === pub.name) return;
+    if (name.trim().length < 2) return toast('Name zu kurz', { kind: 'error' });
+    try { await updatePub(id, { name: name.trim().replace(/\s+/g, ' ') }); toast('Umbenannt'); rerender(); } catch (err) { fail(err); }
+  };
 }
 
 /* ============================================================

@@ -230,3 +230,14 @@ begin
     alter publication supabase_realtime add table public.g_ratings;
   end if;
 end $$;
+
+
+-- ---------- Pub-Standorte ----------
+alter table public.pubs add column if not exists lat double precision check (lat between -90 and 90);
+alter table public.pubs add column if not exists lng double precision check (lng between -180 and 180);
+
+-- Pubs gehören der Runde: alle Mitglieder dürfen Name/Standort pflegen
+drop policy if exists "pubs_update_own" on public.pubs;
+drop policy if exists "pubs_update_members" on public.pubs;
+create policy "pubs_update_members" on public.pubs for update to authenticated
+  using (public.is_member()) with check (public.is_member());
