@@ -383,40 +383,84 @@ async function fetchRatings(pintIds) {
 /* ============================================================
    Fotos
    ============================================================ */
-async function compressImage(file, maxSide = 1600, quality = 0.82) {
-  const url = URL.createObjectURL(file);
-  try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.round(img.naturalWidth * scale);
-    const h = Math.round(img.naturalHeight * scale);
-    const canvas = document.createElement('canvas');
-    canvas.width = w; canvas.height = h;
-    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-    return await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('Bild konnte nicht verarbeitet werden.'))), 'image/jpeg', quality));
-  } catch (e) {
-    throw new Error('Dieses Bildformat kann der Browser nicht lesen. Bitte als JPG/PNG probieren.');
-  } finally {
-    URL.revokeObjectURL(url);
+// Bild laden: erst createImageBitmap (dreht nach EXIF, spart Speicher), sonst klassisch über <img>
+async function loadImageSource(file) {
+  if (window.createImageBitmap) {
+    try {
+      const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      return { src: bmp, w: bmp.width, h: bmp.height, done: () => bmp.close?.() };
+    } catch { /* Fallback unten */ }
   }
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  try {
+    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('decode')); img.src = url; });
+  } catch (e) { URL.revokeObjectURL(url); throw e; }
+  return { src: img, w: img.naturalWidth, h: img.naturalHeight, done: () => URL.revokeObjectURL(url) };
+}
+
+const PHOTO_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+
+async function compressImage(file, maxSide = 1600, quality = 0.82) {
+  try {
+    const { src, w: W, h: H, done } = await loadImageSource(file);
+    try {
+      const scale = Math.min(1, maxSide / Math.max(W, H));
+      const w = Math.max(1, Math.round(W * scale));
+      const h = Math.max(1, Math.round(H * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      canvas.getContext('2d').drawImage(src, 0, 0, w, h);
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', quality));
+      canvas.width = canvas.height = 0; // Speicher sofort freigeben (iOS)
+      if (blob && blob.size > 0) return blob;
+    } finally { done(); }
+  } catch { /* Fallback unten */ }
+  // Verkleinern ging nicht: Original nehmen, wenn Format und Größe passen
+  if (PHOTO_TYPES[file.type] && file.size > 4096 && file.size <= 5 * 1024 * 1024) return file;
+  throw new Error('Dieses Foto konnte nicht verarbeitet werden. Probier es bitte nochmal oder wähl es aus der Mediathek.');
 }
 
 async function uploadPhoto(blob) {
-  const path = `${state.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
-  const { error } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg', cacheControl: '31536000', upsert: false });
-  if (error) throw error;
-  return path;
+  const type = PHOTO_TYPES[blob.type] ? blob.type : 'image/jpeg';
+  const path = `${state.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${PHOTO_TYPES[type]}`;
+  for (let attempt = 1; ; attempt++) {
+    const { error } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: type, cacheControl: '31536000', upsert: attempt > 1 });
+    if (!error) return path;
+    if (attempt >= 2 || !isNetErr(error)) throw error;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
 }
 
-function pickPhoto(cb) {
-  if (navigator.onLine === false || state.offlineOnly) return toast('Fotos brauchen eine Verbindung – das +1 geht auch offline.', { kind: 'error' });
+// Ein festes, unsichtbares Datei-Feld im DOM: iOS verliert sonst nach der Kamera
+// gelegentlich das "change"-Ereignis eines nur im Speicher erzeugten Feldes.
+let photoCb = null;
+const $photoInput = (() => {
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = 'image/*';
-  input.onchange = () => input.files?.[0] && cb(input.files[0]);
-  input.click();
+  input.tabIndex = -1;
+  input.setAttribute('aria-hidden', 'true');
+  input.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none';
+  document.body.append(input);
+  const handle = () => {
+    const file = input.files?.[0];
+    const cb = photoCb;
+    if (!file || !cb) return;
+    photoCb = null;
+    setTimeout(() => { input.value = ''; }, 0);
+    cb(file);
+  };
+  input.addEventListener('change', handle);
+  input.addEventListener('input', handle);
+  return input;
+})();
+
+function pickPhoto(cb) {
+  if (navigator.onLine === false || state.offlineOnly) return toast('Fotos brauchen eine Verbindung – das +1 geht auch offline.', { kind: 'error' });
+  photoCb = cb;
+  $photoInput.value = '';
+  $photoInput.click();
 }
 
 function openComposer(file, { pint } = {}) {
@@ -462,7 +506,9 @@ function openComposer(file, { pint } = {}) {
         price = parsePrice(m.el.querySelector('[name=price]').value);
         if (price === null) throw new Error('Preis prüfen (z. B. 5,90)');
       }
+      btn.textContent = 'Bereite Foto vor …';
       const blob = await compressImage(file);
+      btn.textContent = 'Lädt hoch …';
       path = await uploadPhoto(blob);
       state.lastLocalWrite = Date.now();
       if (attach) {
@@ -2219,6 +2265,11 @@ async function viewMe(alive) {
 /* ============================================================
    Start
    ============================================================ */
+window.addEventListener('unhandledrejection', (e) => {
+  console.error(e.reason);
+  if (state.me && !isNetErr(e.reason)) toast(errMsg(e.reason), { kind: 'error' });
+});
+
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   state.installPrompt = e;
