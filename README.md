@@ -5,7 +5,7 @@ Statische Web-App (PWA) für GitHub Pages. Login, Daten und Fotos laufen über *
 **Funktionen**
 - Jede:r hat ein eigenes Konto (E-Mail + Passwort). Beitreten geht nur mit dem **Gruppen-Code**.
 - **+1 Guinness** mit einem Tipp, inkl. „Rückgängig“, Nachtragen und Löschen
-- **Preis pro Guinness** (Standard 5,90 €, in `config.js` änderbar): Jede:r stellt seinen Preis in der App ein, einzelne Einträge lassen sich unter „Ich“ korrigieren. Die Statistik zeigt Ausgaben, Ø-Preis, Spendierhosen und das teuerste Guinness.
+- **Preis pro Guinness** (Standard 6,30 €, in `config.js` änderbar): Jede:r stellt seinen Preis in der App ein, einzelne Einträge lassen sich unter „Ich“ korrigieren. Die Statistik zeigt Ausgaben, Ø-Preis, Spendierhosen und das teuerste Guinness.
 - **Feed** mit Fotos: Jedes gepostete Foto zählt automatisch als **+1 Guinness**. Fotos lassen sich auch an das gerade getrackte Guinness hängen, dann zählt es nicht doppelt. „Sláinte“-Reaktion per Button oder Doppeltipp.
 - **Statistik pro Jahr:** Rangliste, Liter, Abende, Monats- und Wochentagsverteilung, Auszeichnungen (Rekordabend, Stammgast, Foto-König:in …) und eine Hochrechnung
 - **Split the G:** Jedes Foto lässt sich mit 1–5 ★ bewerten (beim Posten selbst, im Feed von allen). Statistik mit bestem Split des Jahres und G-Rangliste, eigene Folie im Jahresrückblick.

@@ -30,11 +30,11 @@ create table if not exists public.pints (
   drunk_at   timestamptz not null default now(),
   photo_path text,
   caption    text check (caption is null or char_length(caption) <= 280),
-  price      numeric(6,2) not null default 5.90 check (price >= 0 and price <= 100),
+  price      numeric(6,2) not null default 6.30 check (price >= 0 and price <= 100),
   created_at timestamptz not null default now()
 );
 -- für bestehende Installationen
-alter table public.pints add column if not exists price numeric(6,2) not null default 5.90 check (price >= 0 and price <= 100);
+alter table public.pints add column if not exists price numeric(6,2) not null default 6.30 check (price >= 0 and price <= 100);
 create index if not exists pints_drunk_at_idx      on public.pints (drunk_at desc);
 create index if not exists pints_user_drunk_at_idx on public.pints (user_id, drunk_at desc);
 create index if not exists pints_photo_idx         on public.pints (drunk_at desc) where photo_path is not null;

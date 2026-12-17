@@ -14,4 +14,4 @@ export const GROUP_NAME = 'Guinness Crew';
 export const PINT_LITERS = 0.5;
 
 // Standardpreis pro Guinness in € (jede:r kann seinen eigenen in der App ändern)
-export const DEFAULT_PRICE = 5.90;
+export const DEFAULT_PRICE = 6.30;
