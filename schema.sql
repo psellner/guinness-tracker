@@ -52,6 +52,9 @@ as $$
   select exists (select 1 from public.profiles where id = auth.uid());
 $$;
 
+revoke all on function public.is_member() from public, anon;
+grant execute on function public.is_member() to authenticated;
+
 -- Beitreten: prüft den Gruppen-Code und legt das Profil an
 create or replace function public.join_group(p_code text, p_username text, p_color text default '#caa553')
 returns public.profiles
