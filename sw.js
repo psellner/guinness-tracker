@@ -1,6 +1,6 @@
 // Service Worker: macht die App installierbar und startbar ohne Netz.
 // Daten (Supabase) laufen nie über den Cache.
-const CACHE = 'slainte-v10';
+const CACHE = 'slainte-v11';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.json', './icons/icon.svg'];
 const CDN = ['cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
@@ -47,4 +47,35 @@ self.addEventListener('fetch', (e) => {
       })
       .catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => hit || caches.match('./index.html')))
   );
+});
+
+// ---------- Push-Benachrichtigungen ----------
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data ? e.data.text() : '' }; }
+  const url = new URL(d.url || '#/', self.registration.scope).href;
+  e.waitUntil(self.registration.showNotification(d.title || 'Sláinte', {
+    body: d.body || '',
+    icon: 'icons/icon-192.png',
+    badge: 'icons/badge-96.png',
+    tag: d.tag || undefined,
+    renotify: !!d.tag,
+    data: { url },
+  }));
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = e.notification.data?.url || self.registration.scope;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const w of wins) {
+      if (w.url.startsWith(self.registration.scope)) {
+        await w.focus();
+        w.postMessage({ type: 'navigate', url });
+        return;
+      }
+    }
+    await self.clients.openWindow(url);
+  })());
 });

@@ -15,3 +15,6 @@ export const PINT_LITERS = 0.5;
 
 // Standardpreis pro Guinness in € (jede:r kann seinen eigenen in der App ändern)
 export const DEFAULT_PRICE = 6.30;
+
+// Öffentlicher Schlüssel für Push-Benachrichtigungen (VAPID). Der private Teil liegt nur in Supabase.
+export const VAPID_PUBLIC_KEY = 'BIOan47Famvz5cWuxmp3abO77KJU1S9gBgodE4JrP5KpNOlkbQyjq9Z1X49Wsbrny4e7okdLfcx-wgEF-NqpMB0';

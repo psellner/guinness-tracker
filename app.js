@@ -1154,6 +1154,7 @@ async function viewTrack(alive) {
         </button>` : ''}
 
       ${installCard()}
+      ${pushPromptCard()}
 
       <section class="card">
         <h3>Heute in der Runde <span class="muted">${tonight.length || ''}</span></h3>
@@ -1205,6 +1206,12 @@ async function viewTrack(alive) {
   document.getElementById('wrapped')?.addEventListener('click', () => openWrapped(wy));
 
   document.getElementById('install-x')?.addEventListener('click', () => { lsSet('install-dismissed', true); document.getElementById('install').remove(); });
+  document.getElementById('push-x')?.addEventListener('click', () => { lsSet('push-prompt-off', true); document.getElementById('push-prompt').remove(); });
+  document.getElementById('push-on')?.addEventListener('click', async (e) => {
+    e.currentTarget.disabled = true;
+    try { await enablePush(); toast('Benachrichtigungen aktiv 🔔'); document.getElementById('push-prompt')?.remove(); }
+    catch (err) { e.currentTarget.disabled = false; fail(err); }
+  });
   document.getElementById('install-btn')?.addEventListener('click', async () => {
     const prompt = state.installPrompt;
     if (!prompt) return;
@@ -2040,6 +2047,80 @@ async function shareWrapped(w) {
 }
 
 /* ============================================================
+   Push-Benachrichtigungen
+   ============================================================ */
+const NOTIFY_PREFS = [
+  ['meetup_new', 'Neue Terminvorschläge', true],
+  ['meetup_fixed', 'Termin wurde fixiert', true],
+  ['meetup_reminder', 'Erinnerung 3 Stunden vor dem Termin', true],
+  ['meetup_nag', 'Nachfrage, wenn ich nach 24 h noch nicht abgestimmt habe', true],
+  ['pub_live', '„… ist gerade im Pub“ (1× pro Abend & Pub)', true],
+  ['photo', 'Neue Fotos im Feed', false],
+];
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && !!CFG.VAPID_PUBLIC_KEY;
+const needsInstallForPush = () => isIOS() && !isStandalone();
+function b64urlToBytes(b64) {
+  const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+function swReady(ms = 6000) {
+  return Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Service Worker nicht bereit – bitte App neu laden.')), ms)),
+  ]);
+}
+async function pushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await swReady();
+  return reg.pushManager.getSubscription();
+}
+async function saveSubscription(sub) {
+  const j = sub.toJSON();
+  const { error } = await sb.from('push_subscriptions').upsert({
+    user_id: state.me.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth,
+    user_agent: navigator.userAgent.slice(0, 200), last_used: new Date().toISOString(),
+  }, { onConflict: 'endpoint' });
+  if (error) throw error;
+}
+async function enablePush() {
+  if (!pushSupported()) throw new Error('Dieser Browser unterstützt keine Benachrichtigungen.');
+  if (needsInstallForPush()) throw new Error('Am iPhone gehen Benachrichtigungen nur, wenn Sláinte über „Zum Home-Bildschirm“ installiert ist.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Benachrichtigungen wurden nicht erlaubt. Du kannst das in den Einstellungen des Handys ändern.');
+  const reg = await swReady();
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(CFG.VAPID_PUBLIC_KEY) });
+  await saveSubscription(sub);
+  lsSet('push-prompt-off', true);
+}
+async function disablePush() {
+  const sub = await pushSubscription();
+  if (!sub) return;
+  await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint);
+  await sub.unsubscribe().catch(() => {});
+}
+// Beim Start: bestehendes Abo auffrischen (Endpunkte können sich ändern)
+async function syncPush() {
+  try {
+    if (!pushSupported() || Notification.permission !== 'granted') return;
+    const sub = await pushSubscription();
+    if (sub) await saveSubscription(sub);
+  } catch (e) { console.warn('Push-Sync', e); }
+}
+function pushPromptCard() {
+  if (!pushSupported() || lsGet('push-prompt-off')) return '';
+  if (Notification.permission !== 'default') return '';
+  if (needsInstallForPush()) return '';
+  return `<section class="card push-prompt" id="push-prompt">
+    <button class="icon-btn close" id="push-x" aria-label="Ausblenden">${ICON.close}</button>
+    <h3>🔔 Nichts mehr verpassen</h3>
+    <p class="muted small">Benachrichtigungen bei neuen Terminen, Erinnerungen und wenn jemand gerade im Pub ist.</p>
+    <button class="btn primary sm" id="push-on">Aktivieren</button>
+  </section>`;
+}
+
+/* ============================================================
    Termine (Abstimmung)
    ============================================================ */
 const VOTE = { 2: { icon: '✓', label: 'Dabei' }, 1: { icon: '?', label: 'Vielleicht' }, 0: { icon: '✗', label: 'Nein' } };
@@ -2591,6 +2672,15 @@ async function viewMe(alive) {
         <button class="btn ghost sm" id="my-more" hidden>Mehr anzeigen</button>
       </section>
 
+      <section class="card" id="notif-card">
+        <h3>Benachrichtigungen</h3>
+        <div id="notif-status" class="notif-status"><span class="muted small">Prüfe …</span></div>
+        <ul class="prefs">${NOTIFY_PREFS.map(([k, label, def]) => {
+          const on = (me.notify ?? {})[k] ?? def;
+          return `<li><label class="toggle"><span>${label}</span><input type="checkbox" data-pref="${k}" ${on ? 'checked' : ''}><i></i></label></li>`;
+        }).join('')}</ul>
+      </section>
+
       <section class="card">
         <h3>Profil</h3>
         <form id="profile-form" class="stack">
@@ -2694,8 +2784,55 @@ async function viewMe(alive) {
 
   document.getElementById('logout').onclick = async () => {
     stopLive();
+    try { const sub = await pushSubscription(); if (sub) await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint); } catch { /* egal */ }
     await sb.auth.signOut();
   };
+
+  // Benachrichtigungen
+  const $ns = document.getElementById('notif-status');
+  const paintNotif = async () => {
+    if (!pushSupported()) { $ns.innerHTML = '<p class="muted small">Dieser Browser unterstützt keine Benachrichtigungen.</p>'; return; }
+    if (needsInstallForPush()) {
+      $ns.innerHTML = `<p class="muted small">Am iPhone gehen Benachrichtigungen nur in der installierten App: in Safari <span class="kbd">${ICON.share} Teilen</span> → <b>„Zum Home-Bildschirm“</b>, dann die App von dort öffnen.</p>`;
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      $ns.innerHTML = '<p class="muted small">Benachrichtigungen sind für Sláinte blockiert. Erlaube sie in den Einstellungen deines Handys (bzw. Browsers) und lade die App neu.</p>';
+      return;
+    }
+    const sub = await pushSubscription().catch(() => null);
+    if (sub && Notification.permission === 'granted') {
+      $ns.innerHTML = `<p class="notif-on">✓ Aktiv auf diesem Gerät</p>
+        <div class="row"><button class="btn sm" id="push-test">Test senden</button><button class="btn ghost sm" id="push-off">Hier ausschalten</button></div>`;
+      document.getElementById('push-test').onclick = async (e) => {
+        e.currentTarget.disabled = true;
+        try {
+          await saveSubscription(sub);
+          const { data, error } = await sb.functions.invoke('push', { body: { type: 'test' } });
+          if (error) throw error;
+          toast(data?.sent ? 'Test verschickt – gleich sollte er ankommen 🔔' : 'Kein Gerät erreicht – bitte aus- und wieder einschalten.', data?.sent ? {} : { kind: 'error' });
+        } catch (err) { fail(err); } finally { e.currentTarget.disabled = false; }
+      };
+      document.getElementById('push-off').onclick = async () => { try { await disablePush(); toast('Auf diesem Gerät ausgeschaltet'); paintNotif(); } catch (err) { fail(err); } };
+    } else {
+      $ns.innerHTML = '<button class="btn primary" id="push-enable">🔔 Benachrichtigungen aktivieren</button>';
+      document.getElementById('push-enable').onclick = async (e) => {
+        e.currentTarget.disabled = true;
+        try { await enablePush(); toast('Benachrichtigungen aktiv 🔔'); paintNotif(); } catch (err) { e.currentTarget.disabled = false; fail(err); }
+      };
+    }
+  };
+  paintNotif();
+
+  document.querySelectorAll('[data-pref]').forEach((cb) => {
+    cb.onchange = async () => {
+      const notify = { ...Object.fromEntries(NOTIFY_PREFS.map(([k, , d]) => [k, d])), ...(state.me.notify ?? {}), [cb.dataset.pref]: cb.checked };
+      const { data, error } = await sb.from('profiles').update({ notify }).eq('id', me.id).select().single();
+      if (error) { cb.checked = !cb.checked; return fail(error); }
+      state.me = data;
+      lsSet('cache:me', data);
+    };
+  });
 }
 
 /* ============================================================
@@ -2714,6 +2851,10 @@ window.addEventListener('beforeinstallprompt', (e) => {
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data?.type !== 'navigate') return;
+    try { const u = new URL(e.data.url); if (u.hash && u.hash !== location.hash) location.hash = u.hash; } catch { /* egal */ }
+  });
 }
 
 async function goOnline() {
@@ -2782,7 +2923,7 @@ async function init() {
   setInterval(() => { if (myQueue().length) flushQueue(); }, 20000);
 
   if (state.me && !state.offlineOnly) {
-    startLive(); flushQueue();
+    startLive(); flushQueue(); syncPush();
     state.meetups = lsGet('cache:meetups', []) || [];
     loadMeetups().then(() => { if (currentRoute() === 'track' && !overlayOpen()) rerender(); }).catch(() => {});
   }
