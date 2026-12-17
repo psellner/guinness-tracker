@@ -5,7 +5,7 @@
 //  schützt die Row Level Security aus schema.sql.
 // ------------------------------------------------------------
 export const SUPABASE_URL = 'https://dvzfexemgzplbvwelwez.supabase.co';
-export const SUPABASE_ANON_KEY = 'DEIN-ANON-ODER-PUBLISHABLE-KEY';
+export const SUPABASE_ANON_KEY = 'sb_publishable_ci0UkQDmrifCazoo1WLF0A_XD8Hq4FY';
 
 // Name eurer Runde (erscheint in der App)
 export const GROUP_NAME = 'Guinness Crew';
