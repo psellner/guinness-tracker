@@ -4,7 +4,7 @@
 //  Der anon/publishable Key ist absichtlich öffentlich: Die Daten
 //  schützt die Row Level Security aus schema.sql.
 // ------------------------------------------------------------
-export const SUPABASE_URL = 'https://DEIN-PROJEKT.supabase.co';
+export const SUPABASE_URL = 'https://dvzfexemgzplbvwelwez.supabase.co';
 export const SUPABASE_ANON_KEY = 'DEIN-ANON-ODER-PUBLISHABLE-KEY';
 
 // Name eurer Runde (erscheint in der App)
