@@ -5,6 +5,7 @@ Statische Web-App (PWA) für GitHub Pages. Login, Daten und Fotos laufen über *
 **Funktionen**
 - Jede:r hat ein eigenes Konto (E-Mail + Passwort). Beitreten geht nur mit dem **Gruppen-Code**.
 - **+1 Guinness** mit einem Tipp, inkl. „Rückgängig“, Nachtragen und Löschen
+- **Preis pro Guinness** (Standard 5,90 €, in `config.js` änderbar): Jede:r stellt seinen Preis in der App ein, einzelne Einträge lassen sich unter „Ich“ korrigieren. Die Statistik zeigt Ausgaben, Ø-Preis, Spendierhosen und das teuerste Guinness.
 - **Feed** mit Fotos: Jedes gepostete Foto zählt automatisch als **+1 Guinness**. Fotos lassen sich auch an das gerade getrackte Guinness hängen, dann zählt es nicht doppelt. „Sláinte“-Reaktion per Button oder Doppeltipp.
 - **Statistik pro Jahr:** Rangliste, Liter, Abende, Monats- und Wochentagsverteilung, Auszeichnungen (Rekordabend, Stammgast, Foto-König:in …) und eine Hochrechnung
 - Ein Abend zählt bis 6 Uhr früh, d. h. das 1-Uhr-Guinness gehört noch zum Freitag.

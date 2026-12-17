@@ -122,7 +122,8 @@ input[type="datetime-local"] { min-height: 46px; }
 .brand .pint { margin: 0 auto 14px; filter: drop-shadow(0 10px 24px rgba(0, 0, 0, 0.6)); }
 .brand h1 { font-size: 40px; }
 .swatches { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
-.swatch input { position: absolute; opacity: 0; pointer-events: none; }
+.swatch { position: relative; }
+.swatch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; opacity: 0; pointer-events: none; }
 .swatch span { display: block; width: 34px; height: 34px; border-radius: 50%; background: var(--c); cursor: pointer; border: 3px solid transparent; box-shadow: 0 0 0 1px var(--line); }
 .swatch input:checked + span { border-color: var(--bg); box-shadow: 0 0 0 2px var(--c); }
 .swatch input:focus-visible + span { outline: 2px solid var(--cream); outline-offset: 3px; }
@@ -288,7 +289,7 @@ input[type="datetime-local"] { min-height: 46px; }
 /* Toast */
 .toast {
   position: fixed; left: 50%; bottom: calc(88px + var(--safe-b)); z-index: 40;
-  display: flex; align-items: center; gap: 14px; max-width: calc(100% - 32px);
+  display: flex; align-items: center; gap: 14px; width: max-content; max-width: calc(100vw - 32px);
   padding: 11px 12px 11px 16px; border-radius: 14px;
   background: var(--cream); color: #1b120b; font-weight: 500; font-size: 14px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
@@ -309,3 +310,28 @@ body:not(.authed) .toast { bottom: calc(24px + var(--safe-b)); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Preis */
+.spent { display: flex; justify-content: center; gap: 18px; margin: 10px 0 0; font-size: 13px; color: var(--muted); }
+.spent b { color: var(--cream); font-weight: 600; }
+.price-chip {
+  display: block; margin: 0 auto 6px; appearance: none; cursor: pointer;
+  border: 1px solid var(--line); background: var(--card); color: var(--text);
+  border-radius: 999px; padding: 7px 14px; font: 500 14px var(--body);
+}
+.price-chip span { color: var(--gold); margin-left: 4px; }
+.list .price { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.price-btn {
+  appearance: none; border: 1px solid var(--line); background: transparent; color: var(--text);
+  border-radius: 999px; padding: 5px 10px; font: 500 13px var(--body); cursor: pointer; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.preset {
+  appearance: none; border: 1px solid var(--line); background: var(--bg2); color: var(--text);
+  border-radius: 999px; padding: 8px 12px; font: 500 14px var(--body); cursor: pointer;
+}
+.row.two { align-items: flex-end; }
+.row.two > label { flex: 1; min-width: 0; }
+.row.two > label:last-child { flex: 0 0 34%; }
+.ranking .name small { font-size: 12px; font-weight: 400; margin-left: 4px; }

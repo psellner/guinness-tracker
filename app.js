@@ -1,5 +1,6 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { SUPABASE_URL, SUPABASE_ANON_KEY, GROUP_NAME, PINT_LITERS } from './config.js';
+import * as CFG from './config.js';
+const { SUPABASE_URL, SUPABASE_ANON_KEY, GROUP_NAME, PINT_LITERS } = CFG;
 
 /* ============================================================
    Einstellungen
@@ -13,6 +14,7 @@ const MONTHS = ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'];
 const MONTHS_LONG = ['Jänner', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
 const LITERS = Number(PINT_LITERS) || 0.5;
+const DEFAULT_PRICE = Number.isFinite(Number(CFG.DEFAULT_PRICE)) ? Number(CFG.DEFAULT_PRICE) : 5.9;
 const GROUP = GROUP_NAME || 'Guinness Crew';
 
 const configured =
@@ -42,6 +44,21 @@ const pad = (n) => String(n).padStart(2, '0');
 const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c || '') ? c : '#caa553');
 const pintSvg = (cls = '') => `<svg class="pint ${cls}" viewBox="0 0 64 96" aria-hidden="true"><use href="#pint-glass"/></svg>`;
 const fmtNum = (n, d = 0) => Number(n).toLocaleString('de-AT', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtEur = (n, d = 2) => Number(n || 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR', minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtEurShort = (n) => fmtEur(n, Math.abs(n) >= 1000 ? 0 : 2);
+const sumPrice = (rows) => rows.reduce((a, r) => a + (Number(r.price) || 0), 0);
+function parsePrice(v) {
+  const str = String(v ?? '').trim().replace(/\s|€/g, '').replace(',', '.');
+  if (!str) return null;
+  const n = Number(str);
+  return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n * 100) / 100 : null;
+}
+const priceInput = (n) => Number(n).toFixed(2).replace('.', ',');
+// Persönlicher Standardpreis (pro Gerät gemerkt)
+function myPrice() {
+  try { const v = parsePrice(localStorage.getItem('price')); return v ?? DEFAULT_PRICE; } catch { return DEFAULT_PRICE; }
+}
+function setMyPrice(n) { try { localStorage.setItem('price', String(n)); } catch { /* egal */ } }
 
 const ICON = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V4.8c0-.4.4-.8.8-.8h4.4c.4 0 .8.4.8.8V7M6.5 7l.8 12.2c.1.9.8 1.8 1.8 1.8h5.8c1 0 1.7-.9 1.8-1.8L17.5 7"/></svg>',
@@ -193,7 +210,10 @@ function openComposer(file, { pint } = {}) {
     <img class="composer-img" src="${preview}" alt="Vorschau">
     <div class="stack">
       <label>Bildtext <input name="caption" maxlength="280" placeholder="Wo, mit wem, wie war's?"></label>
-      ${attach ? '' : `<label>Wann? <input type="datetime-local" name="when" value="${toLocalInput(new Date())}" max="${toLocalInput(new Date())}"></label>`}
+      ${attach ? '' : `<div class="row two">
+        <label>Wann? <input type="datetime-local" name="when" value="${toLocalInput(new Date())}" max="${toLocalInput(new Date())}"></label>
+        <label>Preis (€) <input name="price" inputmode="decimal" value="${priceInput(myPrice())}"></label>
+      </div>`}
       <p class="muted small">${attach ? 'Wird an dein letztes Guinness gehängt – zählt nicht doppelt.' : 'Zählt automatisch als +1 Guinness.'}</p>
       <div class="row">
         <button class="btn ghost" data-close>Abbrechen</button>
@@ -214,10 +234,12 @@ function openComposer(file, { pint } = {}) {
         const { error } = await sb.from('pints').update({ photo_path: path, caption }).eq('id', pint.id);
         if (error) throw error;
       } else {
+        const price = parsePrice(m.el.querySelector('[name=price]').value);
+        if (price === null) throw new Error('Preis prüfen (z. B. 5,90)');
         const whenVal = m.el.querySelector('[name=when]').value;
         let when = whenVal ? new Date(whenVal) : new Date();
         if (when > new Date()) when = new Date();
-        await addPint({ photo_path: path, caption, drunk_at: when.toISOString() });
+        await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price });
       }
       m.close();
       toast(attach ? 'Foto hinzugefügt 📸' : 'Gepostet – +1 Guinness 🍺');
@@ -229,6 +251,31 @@ function openComposer(file, { pint } = {}) {
       btn.disabled = false;
       btn.textContent = 'Posten';
     }
+  };
+}
+
+function openPriceEditor({ title, note = '', value, onSave }) {
+  const presets = [...new Set([DEFAULT_PRICE, 5.5, 6.5, 7].map((n) => Math.round(n * 100) / 100))].sort((a, b) => a - b);
+  const m = openModal(`
+    <h2>${esc(title)}</h2>
+    <form class="stack" id="price-form">
+      <label>Preis in € <input name="price" inputmode="decimal" autocomplete="off" value="${priceInput(value)}"></label>
+      <div class="presets">${presets.map((n) => `<button type="button" class="preset" data-v="${n}">${fmtEur(n)}${n === DEFAULT_PRICE ? ' · Standard' : ''}</button>`).join('')}</div>
+      ${note ? `<p class="muted small">${esc(note)}</p>` : ''}
+      <div class="row">
+        <button type="button" class="btn ghost" data-close>Abbrechen</button>
+        <button class="btn primary">Speichern</button>
+      </div>
+    </form>`);
+  const form = m.el.querySelector('#price-form');
+  const input = form.price;
+  setTimeout(() => { input.focus(); input.select(); }, 250);
+  form.querySelectorAll('.preset').forEach((b) => { b.onclick = () => { input.value = priceInput(Number(b.dataset.v)); }; });
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const v = parsePrice(input.value);
+    if (v === null) return toast('Preis prüfen (z. B. 5,90)', { kind: 'error' });
+    try { await onSave(v); m.close(); } catch (err) { fail(err); }
   };
 }
 
@@ -436,10 +483,11 @@ async function viewTrack(alive) {
   const now = new Date();
   const year = now.getFullYear();
   const [yr, wk, tonight, recent] = await Promise.all([
-    sb.from('pints').select('id', { count: 'exact', head: true }).eq('user_id', me.id).gte('drunk_at', new Date(year, 0, 1).toISOString()),
+    fetchAll(() => sb.from('pints').select('price').eq('user_id', me.id).gte('drunk_at', new Date(year, 0, 1).toISOString()).order('id'))
+      .then((data) => ({ data, error: null }), (error) => ({ error })),
     sb.from('pints').select('id', { count: 'exact', head: true }).eq('user_id', me.id).gte('drunk_at', weekStart(now).toISOString()),
-    sb.from('pints').select('user_id').gte('drunk_at', nightStart(now).toISOString()),
-    sb.from('pints').select('id, drunk_at, created_at, photo_path, caption').eq('user_id', me.id)
+    sb.from('pints').select('user_id, price').gte('drunk_at', nightStart(now).toISOString()),
+    sb.from('pints').select('id, drunk_at, created_at, photo_path, caption, price').eq('user_id', me.id)
       .order('drunk_at', { ascending: false }).order('id', { ascending: false }).limit(6),
   ]);
   for (const r of [yr, wk, tonight, recent]) if (r.error) throw r.error;
@@ -448,6 +496,10 @@ async function viewTrack(alive) {
   const round = new Map();
   for (const r of tonight.data) round.set(r.user_id, (round.get(r.user_id) || 0) + 1);
   const mine = round.get(me.id) || 0;
+  const mineSpent = sumPrice(tonight.data.filter((r) => r.user_id === me.id));
+  const yearCount = yr.data.length;
+  const yearSpent = sumPrice(yr.data);
+  const price = myPrice();
   const roundList = [...round.entries()].sort((a, b) => b[1] - a[1]);
   const last = recent.data[0];
   const canAttach = last && !last.photo_path && Date.now() - new Date(last.created_at).getTime() < ATTACH_WINDOW_MIN * 60e3;
@@ -462,13 +514,15 @@ async function viewTrack(alive) {
       <div class="tally">
         <div><b>${mine}</b><span>Heute</span></div>
         <div><b>${wk.count ?? 0}</b><span>Woche</span></div>
-        <div><b>${yr.count ?? 0}</b><span>${year}</span></div>
+        <div><b>${yearCount}</b><span>${year}</span></div>
       </div>
+      <p class="spent"><span>Heute <b>${fmtEur(mineSpent)}</b></span><span>${year} <b>${fmtEurShort(yearSpent)}</b></span></p>
 
       <button class="pour" id="pour" aria-label="Ein Guinness eintragen">
         ${pintSvg()}
         <span class="pour-label">+1 Guinness</span>
       </button>
+      <button class="price-chip" id="price">${fmtEur(price)} pro Guinness <span aria-hidden="true">✎</span></button>
       <p class="hint">Ein Abend zählt bis ${ROLLOVER_H} Uhr früh.</p>
 
       ${canAttach ? `
@@ -491,7 +545,7 @@ async function viewTrack(alive) {
       <section class="card">
         <h3>Deine letzten</h3>
         ${recent.data.length ? `<ul class="list">${recent.data.map((p) => `
-          <li><span>${fmtDateTime(p.drunk_at)}</span>${p.photo_path ? '<span class="tag">Foto</span>' : ''}
+          <li><span>${fmtDateTime(p.drunk_at)}</span>${p.photo_path ? '<span class="tag">Foto</span>' : ''}<span class="price">${fmtEur(p.price)}</span>
             <button class="icon-btn" data-del="${p.id}" aria-label="Löschen">${ICON.trash}</button></li>`).join('')}</ul>`
           : '<p class="muted">Noch nichts eingetragen.</p>'}
         <details class="backfill">
@@ -510,8 +564,8 @@ async function viewTrack(alive) {
     navigator.vibrate?.(30);
     pour.classList.remove('pop'); void pour.offsetWidth; pour.classList.add('pop');
     try {
-      const p = await addPint();
-      toast(`Sláinte! Nr. ${mine + 1} heute 🍺`, {
+      const p = await addPint({ price });
+      toast(`Sláinte! Nr. ${mine + 1} heute · ${fmtEur(price)} 🍺`, {
         action: { label: 'Rückgängig', fn: async () => { try { await deletePint(p); toast('Rückgängig gemacht'); rerender(); } catch (e) { fail(e); } } },
       });
       await rerender();
@@ -545,8 +599,15 @@ async function viewTrack(alive) {
     e.preventDefault();
     const when = new Date(e.target.when.value);
     if (isNaN(when) || when > new Date()) return toast('Zeitpunkt prüfen', { kind: 'error' });
-    try { await addPint({ drunk_at: when.toISOString() }); toast(`Nachgetragen: ${fmtDateTime(when)}`); rerender(); } catch (err) { fail(err); }
+    try { await addPint({ drunk_at: when.toISOString(), price }); toast(`Nachgetragen: ${fmtDateTime(when)} · ${fmtEur(price)}`); rerender(); } catch (err) { fail(err); }
   };
+
+  document.getElementById('price').onclick = () => openPriceEditor({
+    title: 'Preis pro Guinness',
+    note: 'Gilt ab jetzt für deine neuen Guinness (auf diesem Gerät). Einzelne Einträge änderst du unter „Ich“.',
+    value: price,
+    onSave: (v) => { setMyPrice(v); toast(`Neuer Preis: ${fmtEur(v)}`); rerender(); },
+  });
 }
 
 /* ============================================================
@@ -690,12 +751,18 @@ function computeStats(rows) {
   const nights = new Set();
   let first = null;
   let photos = 0;
+  let spent = 0;
+  let priciest = null;
 
   for (const r of rows) {
     const d = new Date(r.drunk_at);
     let u = users.get(r.user_id);
-    if (!u) users.set(r.user_id, (u = { id: r.user_id, count: 0, photos: 0, days: new Map() }));
+    if (!u) users.set(r.user_id, (u = { id: r.user_id, count: 0, photos: 0, spent: 0, days: new Map() }));
     u.count++;
+    const pr = Number(r.price) || 0;
+    u.spent += pr;
+    spent += pr;
+    if (!priciest || pr > Number(priciest.price)) priciest = r;
     if (r.photo_path) { u.photos++; photos++; }
     const k = dayKey(d);
     u.days.set(k, (u.days.get(k) || 0) + 1);
@@ -707,7 +774,7 @@ function computeStats(rows) {
   }
 
   const ids = new Set([...state.profiles.keys(), ...users.keys()]);
-  const ranking = [...ids].map((id) => users.get(id) || { id, count: 0, photos: 0, days: new Map() })
+  const ranking = [...ids].map((id) => users.get(id) || { id, count: 0, photos: 0, spent: 0, days: new Map() })
     .sort((a, b) => b.count - a.count || prof(a.id).username.localeCompare(prof(b.id).username, 'de'));
 
   let record = null;
@@ -718,12 +785,13 @@ function computeStats(rows) {
   }
   const active = [...users.values()];
   const photoKing = active.filter((u) => u.photos).sort((a, b) => b.photos - a.photos)[0];
+  const bigSpender = [...active].sort((a, b) => b.spent - a.spent)[0];
   const regular = active.sort((a, b) => b.days.size - a.days.size)[0];
   const maxMonth = Math.max(...months);
   const maxWd = Math.max(...weekdays);
 
   return {
-    total: rows.length, photos, nights: nights.size, users, ranking, months, monthsMe, weekdays, record, first,
+    total: rows.length, photos, nights: nights.size, spent, priciest, bigSpender, users, ranking, months, monthsMe, weekdays, record, first,
     photoKing, regular,
     topMonth: maxMonth ? months.indexOf(maxMonth) : -1,
     topWeekday: maxWd ? weekdays.indexOf(maxWd) : -1,
@@ -734,7 +802,7 @@ async function viewStats(alive) {
   const y = state.statsYear;
   const nowY = new Date().getFullYear();
   const [rows, firstRes] = await Promise.all([
-    fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, photo_path')
+    fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, photo_path, price')
       .gte('drunk_at', new Date(y, 0, 1).toISOString())
       .lt('drunk_at', new Date(y + 1, 0, 1).toISOString())
       .order('id')),
@@ -762,7 +830,8 @@ async function viewStats(alive) {
   if (y === nowY && meCount) {
     const start = new Date(y, 0, 1), end = new Date(y + 1, 0, 1);
     const frac = (Date.now() - start) / (end - start);
-    if (frac > 0.02) projection = `<p class="projection">Hochrechnung: Du landest bei <b>~${Math.round(meCount / frac)}</b> Guinness bis Silvester.</p>`;
+    const meSpent = s.users.get(state.me.id)?.spent || 0;
+    if (frac > 0.02) projection = `<p class="projection">Hochrechnung: Du landest bei <b>~${Math.round(meCount / frac)}</b> Guinness bzw. <b>~${fmtEur(meSpent / frac, 0)}</b> bis Silvester.</p>`;
   }
 
   const fact = (label, value, sub = '') => `<li><span class="muted small">${label}</span><b>${value}</b>${sub ? `<span class="muted small">${sub}</span>` : ''}</li>`;
@@ -780,6 +849,8 @@ async function viewStats(alive) {
         <div class="kpi"><b>${fmtNum(s.total * LITERS, s.total * LITERS < 100 ? 1 : 0)}</b><span>Liter</span></div>
         <div class="kpi"><b>${fmtNum(s.nights)}</b><span>Abende</span></div>
         <div class="kpi"><b>${fmtNum(s.photos)}</b><span>Fotos</span></div>
+        <div class="kpi"><b>${fmtEurShort(s.spent)}</b><span>ausgegeben</span></div>
+        <div class="kpi"><b>${s.total ? fmtEur(s.spent / s.total) : '–'}</b><span>Ø pro Guinness</span></div>
       </div>
 
       ${s.total === 0 ? `<div class="empty">${pintSvg('big')}<p>In ${y} wurde noch kein Guinness eingetragen.</p></div>` : `
@@ -790,7 +861,7 @@ async function viewStats(alive) {
           return `<li class="${u.id === state.me.id ? 'me' : ''} ${u.count === 0 ? 'zero' : ''}">
             <span class="pos">${medal(u.rank, u.count)}</span>
             ${avatar(p)}
-            <span class="rank-main"><span class="name">${esc(p.username)}</span>
+            <span class="rank-main"><span class="name">${esc(p.username)}${u.count ? ` <small class="muted">${fmtEurShort(u.spent)}</small>` : ''}</span>
               <span class="bar"><i style="width:${leader ? (u.count / leader) * 100 : 0}%; --c:${safeColor(p.color)}"></i></span></span>
             <b>${u.count}</b>
           </li>`;
@@ -822,6 +893,8 @@ async function viewStats(alive) {
           ${s.record ? fact('Rekordabend', `${esc(prof(s.record.id).username)} · ${s.record.count} Guinness`, fmtDay(s.record.day)) : ''}
           ${s.regular ? fact('Stammgast', esc(prof(s.regular.id).username), `an ${s.regular.days.size} Abenden dabei`) : ''}
           ${s.photoKing ? fact('Foto-König:in', esc(prof(s.photoKing.id).username), `${s.photoKing.photos} Fotos`) : ''}
+          ${s.bigSpender?.spent ? fact('Spendierhosen', esc(prof(s.bigSpender.id).username), `${fmtEurShort(s.bigSpender.spent)} ausgegeben`) : ''}
+          ${s.priciest && Number(s.priciest.price) > 0 ? fact('Teuerstes Guinness', fmtEur(s.priciest.price), `${esc(prof(s.priciest.user_id).username)} · ${new Date(s.priciest.drunk_at).toLocaleDateString('de-AT', { day: 'numeric', month: 'short' })}`) : ''}
           ${s.topMonth >= 0 ? fact('Stärkster Monat', MONTHS_LONG[s.topMonth], `${s.months[s.topMonth]} Guinness`) : ''}
           ${s.topWeekday >= 0 ? fact('Lieblingstag', ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'][s.topWeekday], `${s.weekdays[s.topWeekday]} Guinness`) : ''}
           ${s.first ? fact(`Erstes Guinness ${y}`, esc(prof(s.first.user_id).username), fmtDateTime(s.first.drunk_at)) : ''}
@@ -840,13 +913,10 @@ async function viewStats(alive) {
 async function viewMe(alive) {
   const me = state.me;
   const year = new Date().getFullYear();
-  const [all, yr] = await Promise.all([
-    sb.from('pints').select('id', { count: 'exact', head: true }).eq('user_id', me.id),
-    sb.from('pints').select('id', { count: 'exact', head: true }).eq('user_id', me.id).gte('drunk_at', new Date(year, 0, 1).toISOString()),
-  ]);
-  if (all.error) throw all.error;
-  if (yr.error) throw yr.error;
+  const allRows = await fetchAll(() => sb.from('pints').select('price, drunk_at').eq('user_id', me.id).order('id'));
   if (!alive()) return;
+  const yStart = new Date(year, 0, 1);
+  const yrRows = allRows.filter((r) => new Date(r.drunk_at) >= yStart);
 
   const since = new Date(me.created_at).toLocaleDateString('de-AT', { month: 'long', year: 'numeric' });
   $view.innerHTML = `
@@ -854,8 +924,10 @@ async function viewMe(alive) {
       <div class="me-head">${avatar(me, 'xl')}<div><h1>${esc(me.username)}</h1><p class="muted">${esc(state.session.user.email)} · dabei seit ${since}</p></div></div>
 
       <div class="kpis">
-        <div class="kpi"><b>${all.count ?? 0}</b><span>Guinness insgesamt</span></div>
-        <div class="kpi"><b>${yr.count ?? 0}</b><span>in ${year}</span></div>
+        <div class="kpi"><b>${allRows.length}</b><span>Guinness insgesamt</span></div>
+        <div class="kpi"><b>${yrRows.length}</b><span>in ${year}</span></div>
+        <div class="kpi"><b>${fmtEurShort(sumPrice(allRows))}</b><span>insgesamt ausgegeben</span></div>
+        <div class="kpi"><b>${fmtEurShort(sumPrice(yrRows))}</b><span>ausgegeben ${year}</span></div>
       </div>
 
       <section class="card">
@@ -882,7 +954,7 @@ async function viewMe(alive) {
   let offset = 0;
   const PAGE = 20;
   async function loadMine() {
-    const { data, error } = await sb.from('pints').select('id, drunk_at, photo_path, caption').eq('user_id', me.id)
+    const { data, error } = await sb.from('pints').select('id, drunk_at, photo_path, caption, price').eq('user_id', me.id)
       .order('drunk_at', { ascending: false }).order('id', { ascending: false }).range(offset, offset + PAGE - 1);
     if (error) throw error;
     if (!alive()) return;
@@ -893,6 +965,7 @@ async function viewMe(alive) {
         <li data-id="${p.id}">
           ${p.photo_path ? `<img class="thumb" src="${esc(photoUrl(p.photo_path))}" alt="" loading="lazy">` : `<span class="thumb none">${pintSvg()}</span>`}
           <span class="li-main"><span>${fmtDateTime(p.drunk_at)}</span>${p.caption ? `<small class="muted">${esc(p.caption)}</small>` : ''}</span>
+          <button class="price-btn" data-price aria-label="Preis ändern">${fmtEur(p.price)}</button>
           <button class="icon-btn" data-del aria-label="Löschen">${ICON.trash}</button>
         </li>`);
     }
@@ -903,6 +976,22 @@ async function viewMe(alive) {
   $more.onclick = () => loadMine().catch(fail);
 
   $list.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-price]')) {
+      const li = e.target.closest('li');
+      const p = mineById.get(Number(li.dataset.id));
+      if (!p) return;
+      return openPriceEditor({
+        title: 'Preis ändern',
+        note: `Guinness vom ${fmtDateTime(p.drunk_at)}`,
+        value: Number(p.price),
+        onSave: async (v) => {
+          const { error } = await sb.from('pints').update({ price: v }).eq('id', p.id);
+          if (error) throw error;
+          toast(`Preis geändert: ${fmtEur(v)}`);
+          rerender();
+        },
+      });
+    }
     if (!e.target.closest('[data-del]')) return;
     const li = e.target.closest('li');
     const p = mineById.get(Number(li.dataset.id));

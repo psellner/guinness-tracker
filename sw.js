@@ -1,6 +1,6 @@
 // Minimaler Service Worker: macht die App installierbar und lädt die
 // App-Dateien auch bei schlechtem Netz. Daten (Supabase) laufen immer live.
-const CACHE = 'slainte-v2';
+const CACHE = 'slainte-v3';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.json', './icons/icon.svg'];
 
 self.addEventListener('install', (e) => {
