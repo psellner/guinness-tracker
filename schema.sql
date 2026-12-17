@@ -241,3 +241,94 @@ drop policy if exists "pubs_update_own" on public.pubs;
 drop policy if exists "pubs_update_members" on public.pubs;
 create policy "pubs_update_members" on public.pubs for update to authenticated
   using (public.is_member()) with check (public.is_member());
+
+
+-- ---------- Terminabstimmung ----------
+create table if not exists public.meetups (
+  id              bigint generated always as identity primary key,
+  title           text not null default 'Guinness-Abend' check (char_length(trim(title)) between 1 and 80),
+  note            text check (note is null or char_length(note) <= 500),
+  pub_id          bigint references public.pubs (id) on delete set null,
+  status          text not null default 'open' check (status in ('open', 'fixed', 'cancelled')),
+  fixed_option_id bigint,
+  created_by      uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  created_at      timestamptz not null default now()
+);
+create index if not exists meetups_created_idx on public.meetups (created_at desc);
+
+create table if not exists public.meetup_options (
+  id         bigint generated always as identity primary key,
+  meetup_id  bigint not null references public.meetups (id) on delete cascade,
+  starts_at  timestamptz not null,
+  created_by uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (meetup_id, starts_at)
+);
+create index if not exists meetup_options_meetup_idx on public.meetup_options (meetup_id);
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'meetups_fixed_option_fk') then
+    alter table public.meetups add constraint meetups_fixed_option_fk
+      foreign key (fixed_option_id) references public.meetup_options (id) on delete set null;
+  end if;
+end $$;
+
+create table if not exists public.meetup_votes (
+  option_id  bigint not null references public.meetup_options (id) on delete cascade,
+  user_id    uuid   not null default auth.uid() references public.profiles (id) on delete cascade,
+  vote       smallint not null check (vote in (0, 1, 2)),  -- 2 = dabei, 1 = vielleicht, 0 = nein
+  updated_at timestamptz not null default now(),
+  primary key (option_id, user_id)
+);
+
+alter table public.meetups        enable row level security;
+alter table public.meetup_options enable row level security;
+alter table public.meetup_votes   enable row level security;
+
+drop policy if exists "meetups_select" on public.meetups;
+create policy "meetups_select" on public.meetups for select to authenticated using (public.is_member());
+drop policy if exists "meetups_insert" on public.meetups;
+create policy "meetups_insert" on public.meetups for insert to authenticated
+  with check (created_by = auth.uid() and public.is_member());
+drop policy if exists "meetups_update_own" on public.meetups;
+create policy "meetups_update_own" on public.meetups for update to authenticated
+  using (created_by = auth.uid()) with check (created_by = auth.uid());
+drop policy if exists "meetups_delete_own" on public.meetups;
+create policy "meetups_delete_own" on public.meetups for delete to authenticated using (created_by = auth.uid());
+
+drop policy if exists "meetup_options_select" on public.meetup_options;
+create policy "meetup_options_select" on public.meetup_options for select to authenticated using (public.is_member());
+drop policy if exists "meetup_options_insert" on public.meetup_options;
+create policy "meetup_options_insert" on public.meetup_options for insert to authenticated
+  with check (
+    created_by = auth.uid() and public.is_member()
+    and exists (select 1 from public.meetups m where m.id = meetup_id and m.status = 'open')
+  );
+drop policy if exists "meetup_options_delete" on public.meetup_options;
+create policy "meetup_options_delete" on public.meetup_options for delete to authenticated
+  using (
+    created_by = auth.uid()
+    or exists (select 1 from public.meetups m where m.id = meetup_id and m.created_by = auth.uid())
+  );
+
+drop policy if exists "meetup_votes_select" on public.meetup_votes;
+create policy "meetup_votes_select" on public.meetup_votes for select to authenticated using (public.is_member());
+drop policy if exists "meetup_votes_insert_own" on public.meetup_votes;
+create policy "meetup_votes_insert_own" on public.meetup_votes for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member());
+drop policy if exists "meetup_votes_update_own" on public.meetup_votes;
+create policy "meetup_votes_update_own" on public.meetup_votes for update to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+drop policy if exists "meetup_votes_delete_own" on public.meetup_votes;
+create policy "meetup_votes_delete_own" on public.meetup_votes for delete to authenticated using (user_id = auth.uid());
+
+do $$
+declare t text;
+begin
+  foreach t in array array['meetups', 'meetup_options', 'meetup_votes'] loop
+    if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = t) then
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    end if;
+  end loop;
+end $$;

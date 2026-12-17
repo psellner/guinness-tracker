@@ -36,6 +36,7 @@ const state = {
   live: null,           // Realtime-Kanal
   feedHook: null,       // Live-Updates für die offene Feed-Ansicht
   lastLocalWrite: 0,
+  meetups: [],          // Terminabstimmungen (Cache für Badge & Startseite)
 };
 
 const $view = document.getElementById('view');
@@ -303,6 +304,9 @@ function startLive() {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'pints' }, (p) => onPintChange(p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'cheers' }, (p) => state.feedHook?.('cheer', p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'g_ratings' }, (p) => state.feedHook?.('rating', p))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'meetups' }, (p) => onMeetupChange('meetups', p))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'meetup_options' }, (p) => onMeetupChange('meetup_options', p))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'meetup_votes' }, (p) => onMeetupChange('meetup_votes', p))
     .subscribe();
 }
 function stopLive() {
@@ -827,7 +831,7 @@ async function chooseCurrentPub(id) {
 /* ============================================================
    Router
    ============================================================ */
-const routes = { track: viewTrack, feed: viewFeed, stats: viewStats, me: viewMe, pub: viewPub };
+const routes = { track: viewTrack, feed: viewFeed, termine: viewMeetups, stats: viewStats, me: viewMe, pub: viewPub };
 let routeToken = 0;
 
 function currentRoute() {
@@ -1140,6 +1144,8 @@ async function viewTrack(alive) {
           <span class="attach-icon">${ICON.camera}</span>
           <span><b>Foto zum letzten Guinness</b><small>zählt nicht doppelt</small></span>
         </button>` : ''}
+
+      ${meetupTeaser()}
 
       ${wy && !offline ? `
         <button class="card wrapped-teaser" id="wrapped">
@@ -2034,6 +2040,436 @@ async function shareWrapped(w) {
 }
 
 /* ============================================================
+   Termine (Abstimmung)
+   ============================================================ */
+const VOTE = { 2: { icon: '✓', label: 'Dabei' }, 1: { icon: '?', label: 'Vielleicht' }, 0: { icon: '✗', label: 'Nein' } };
+const fmtOptDay = (ts) => new Date(ts).toLocaleDateString('de-AT', { weekday: 'short', day: 'numeric', month: 'short' });
+const fmtOptTime = (ts) => new Date(ts).toLocaleTimeString('de-AT', { hour: '2-digit', minute: '2-digit' });
+function relDays(ts) {
+  const a = new Date(); a.setHours(0, 0, 0, 0);
+  const b = new Date(ts); b.setHours(0, 0, 0, 0);
+  const d = Math.round((b - a) / 86400e3);
+  return d === 0 ? 'heute' : d === 1 ? 'morgen' : d === -1 ? 'gestern' : d > 1 ? `in ${d} Tagen` : `vor ${-d} Tagen`;
+}
+
+async function fetchIn(table, cols, key, ids) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data, error } = await sb.from(table).select(cols).in(key, ids.slice(i, i + 100));
+    if (error) throw error;
+    out.push(...data);
+  }
+  return out;
+}
+
+async function loadMeetups() {
+  const { data, error } = await sb.from('meetups').select('*').order('created_at', { ascending: false }).limit(60);
+  if (error) throw error;
+  const options = data.length ? await fetchIn('meetup_options', 'id, meetup_id, starts_at, created_by', 'meetup_id', data.map((m) => m.id)) : [];
+  const votes = options.length ? await fetchIn('meetup_votes', 'option_id, user_id, vote', 'option_id', options.map((o) => o.id)) : [];
+  const byId = new Map(data.map((m) => [m.id, { ...m, options: [] }]));
+  const optById = new Map();
+  for (const o of options) { const x = { ...o, votes: [] }; optById.set(o.id, x); byId.get(o.meetup_id)?.options.push(x); }
+  for (const v of votes) optById.get(v.option_id)?.votes.push(v);
+  for (const m of byId.values()) m.options.sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at));
+  state.meetups = [...byId.values()];
+  lsSet('cache:meetups', state.meetups);
+  updateMeetupBadge();
+  return state.meetups;
+}
+
+const optCounts = (o) => ({ yes: o.votes.filter((v) => v.vote === 2).length, maybe: o.votes.filter((v) => v.vote === 1).length, no: o.votes.filter((v) => v.vote === 0).length });
+const myVoteOn = (o) => o.votes.find((v) => v.user_id === state.me.id)?.vote ?? null;
+const fixedOpt = (m) => m.options.find((o) => o.id === m.fixed_option_id) || null;
+
+function meetupKind(m, now = Date.now()) {
+  if (m.status === 'cancelled') return 'past';
+  if (m.status === 'fixed') {
+    const o = fixedOpt(m);
+    return o && new Date(o.starts_at).getTime() > now - 8 * 3600e3 ? 'fixed' : 'past';
+  }
+  return m.options.some((o) => new Date(o.starts_at).getTime() > now - 2 * 3600e3) ? 'open' : 'past';
+}
+function bestOption(m) {
+  const now = Date.now();
+  const cands = m.options.filter((o) => new Date(o.starts_at).getTime() > now - 2 * 3600e3);
+  let best = null, bc = null;
+  for (const o of cands) {
+    const c = optCounts(o);
+    if (!c.yes && !c.maybe) continue;
+    if (!best || c.yes > bc.yes || (c.yes === bc.yes && c.maybe > bc.maybe)) { best = o; bc = c; }
+  }
+  return best;
+}
+const needsMyVote = (m) => meetupKind(m) === 'open' && !m.options.some((o) => myVoteOn(o) !== null);
+
+function updateMeetupBadge() {
+  const b = $tabbar.querySelector('[data-tab=termine] .badge');
+  if (!b || !state.me) return;
+  const n = state.meetups.filter(needsMyVote).length;
+  b.hidden = !n;
+  b.textContent = n;
+}
+
+function meetupTeaser() {
+  if (!state.me || !state.meetups.length) return '';
+  const now = Date.now();
+  const next = state.meetups.filter((m) => meetupKind(m) === 'fixed')
+    .map((m) => ({ m, o: fixedOpt(m) })).filter((x) => x.o && new Date(x.o.starts_at).getTime() > now - 8 * 3600e3)
+    .sort((a, b) => new Date(a.o.starts_at) - new Date(b.o.starts_at))[0];
+  const open = state.meetups.filter(needsMyVote).length;
+  let html = '';
+  if (next) {
+    const c = optCounts(next.o);
+    html += `<a class="card attach meet-teaser" href="#/termine">
+      <span class="attach-icon cal"><small>${new Date(next.o.starts_at).toLocaleDateString('de-AT', { weekday: 'short' }).replace('.', '')}</small><b>${new Date(next.o.starts_at).getDate()}</b></span>
+      <span><b>${esc(next.m.title)} · ${relDays(next.o.starts_at)}</b><small>${fmtOptTime(next.o.starts_at)}${next.m.pub_id ? ` · ${esc(pubName(next.m.pub_id))}` : ''} · ${c.yes} dabei</small></span></a>`;
+  }
+  if (open) html += `<a class="card attach meet-teaser vote" href="#/termine"><span class="attach-icon">🗳️</span><span><b>${open === 1 ? 'Eine Abstimmung wartet' : `${open} Abstimmungen warten`} auf dich</b><small>Wann geht's auf ein Guinness?</small></span></a>`;
+  return html;
+}
+
+let meetupTimer;
+async function onMeetupChange(table, { eventType, new: n }) {
+  const fromMe = n?.created_by === state.me?.id || n?.user_id === state.me?.id;
+  if (table === 'meetups' && !fromMe && n?.id) {
+    await ensureKnown([{ user_id: n.created_by }]);
+    if (eventType === 'INSERT') toast(`${prof(n.created_by).username} schlägt einen Termin vor 📅`);
+    if (eventType === 'UPDATE' && n.status === 'fixed') toast(`Termin fixiert: ${n.title} 📅`);
+  }
+  clearTimeout(meetupTimer);
+  meetupTimer = setTimeout(async () => {
+    try { await loadMeetups(); } catch { return; }
+    if (overlayOpen() || document.visibilityState !== 'visible') return;
+    const r = currentRoute();
+    if (r === 'termine' && !(fromMe && Date.now() - state.lastLocalWrite < 3000)) rerender();
+    if (r === 'track' && table === 'meetups') rerender();
+  }, 700);
+}
+
+function voteButtons(o, disabled = false) {
+  const mine = myVoteOn(o);
+  return `<span class="vote3">${[2, 1, 0].map((v) => `<button type="button" class="v v${v} ${mine === v ? 'on' : ''}" data-vote="${v}" data-opt="${o.id}" ${disabled ? 'disabled' : ''} aria-label="${VOTE[v].label}" title="${VOTE[v].label}">${VOTE[v].icon}</button>`).join('')}</span>`;
+}
+
+function avatarsMini(votes, vote) {
+  const list = votes.filter((v) => v.vote === vote);
+  return list.map((v) => avatar(prof(v.user_id), 'xs')).join('');
+}
+
+function meetupCard(m) {
+  const kind = meetupKind(m);
+  const mine = m.created_by === state.me.id;
+  const creator = prof(m.created_by);
+  const pubBit = m.pub_id ? `<a class="pub-ref" href="#/pub/${m.pub_id}">${ICON.pin}${esc(pubName(m.pub_id))}</a>` : '';
+  const actions = (extra = '') => `<div class="meet-actions">
+      ${extra}
+      <button class="btn ghost sm" data-share>${ICON.share}<span>Teilen</span></button>
+      ${mine ? `<button class="btn ghost sm danger" data-del>${kind === 'past' ? 'Löschen' : 'Absagen'}</button>` : ''}
+    </div>`;
+
+  if (kind === 'fixed') {
+    const o = fixedOpt(m);
+    const c = optCounts(o);
+    const d = new Date(o.starts_at);
+    return `<article class="meet fixed" data-m="${m.id}">
+      <div class="meet-top">
+        <div class="cal-block"><span>${d.toLocaleDateString('de-AT', { weekday: 'short' }).replace('.', '')}</span><b>${d.getDate()}</b><span>${d.toLocaleDateString('de-AT', { month: 'short' }).replace('.', '')}</span></div>
+        <div class="meet-head">
+          <span class="tag ok">Fixiert · ${relDays(o.starts_at)}</span>
+          <h3>${esc(m.title)}</h3>
+          <p class="muted small">${fmtOptTime(o.starts_at)} Uhr${pubBit ? ` · ${pubBit}` : ''}</p>
+        </div>
+      </div>
+      ${m.note ? `<p class="meet-note">${esc(m.note)}</p>` : ''}
+      <div class="attendees">${avatarsMini(o.votes, 2)}${avatarsMini(o.votes, 1).replace(/class="avatar xs/g, 'class="avatar xs maybe')}<span class="muted small">${c.yes} dabei${c.maybe ? ` · ${c.maybe} vielleicht` : ''}${c.no ? ` · ${c.no} nicht` : ''}</span></div>
+      <div class="my-vote"><span class="muted small">Bist du dabei?</span>${voteButtons(o)}</div>
+      ${actions(`<button class="btn ghost sm" data-ics>📅<span>Kalender</span></button>${mine ? '<button class="btn ghost sm" data-reopen>Wieder öffnen</button>' : ''}`)}
+    </article>`;
+  }
+
+  if (kind === 'open') {
+    const best = bestOption(m);
+    const voters = new Set(m.options.flatMap((o) => o.votes.map((v) => v.user_id)));
+    const missing = [...state.profiles.values()].filter((p) => !voters.has(p.id));
+    const now = Date.now();
+    return `<article class="meet open" data-m="${m.id}">
+      <div class="meet-head">
+        <span class="tag">Abstimmung</span>
+        <h3>${esc(m.title)}</h3>
+        <p class="muted small">von ${esc(creator.username)}${pubBit ? ` · ${pubBit}` : ''}</p>
+      </div>
+      ${m.note ? `<p class="meet-note">${esc(m.note)}</p>` : ''}
+      <ul class="opts">${m.options.map((o) => {
+        const c = optCounts(o);
+        const past = new Date(o.starts_at).getTime() < now - 2 * 3600e3;
+        return `<li class="opt ${best && best.id === o.id ? 'best' : ''} ${past ? 'past' : ''}">
+          <div class="opt-info">
+            <div class="opt-date"><b>${fmtOptDay(o.starts_at)}</b><span>${fmtOptTime(o.starts_at)}</span></div>
+            <div class="opt-people">${avatarsMini(o.votes, 2)}${avatarsMini(o.votes, 1).replace(/class="avatar xs/g, 'class="avatar xs maybe')}</div>
+            <div class="opt-count"><b>${c.yes}</b>✓${c.maybe ? ` <span>${c.maybe}?</span>` : ''}</div>
+          </div>
+          <div class="opt-act">${voteButtons(o, past)}${mine && !past ? `<button class="btn sm fix" data-fix="${o.id}">Fixieren</button>` : ''}</div>
+        </li>`;
+      }).join('')}</ul>
+      ${missing.length ? `<p class="muted small missing">Noch nicht abgestimmt: ${missing.map((p) => esc(p.username)).join(', ')}</p>` : ''}
+      ${actions('<button class="btn ghost sm" data-addopt>+ Termin</button>')}
+    </article>`;
+  }
+
+  // vergangen / abgesagt
+  const o = fixedOpt(m) || m.options[m.options.length - 1];
+  return `<article class="meet past" data-m="${m.id}">
+    <div class="meet-head">
+      <h3>${esc(m.title)}</h3>
+      <p class="muted small">${m.status === 'cancelled' ? 'Abgesagt' : m.status === 'fixed' ? `${o ? fmtOptDay(o.starts_at) : ''} · ${o ? optCounts(o).yes : 0} dabei` : 'Abstimmung abgelaufen'}${pubBit ? ` · ${pubBit}` : ''}</p>
+    </div>
+    ${mine ? actions() : ''}
+  </article>`;
+}
+
+function icsFile(m, o) {
+  const dt = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const escI = (t) => String(t || '').replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\n/g, '\\n');
+  const start = new Date(o.starts_at);
+  const end = new Date(start.getTime() + 3 * 3600e3);
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Slainte//Guinness//DE', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VEVENT', `UID:slainte-meetup-${m.id}-${o.id}`, `DTSTAMP:${dt(new Date())}`, `DTSTART:${dt(start)}`, `DTEND:${dt(end)}`,
+    `SUMMARY:${escI(`🍺 ${m.title}`)}`,
+    m.pub_id ? `LOCATION:${escI(pubName(m.pub_id))}` : null,
+    `DESCRIPTION:${escI(`${m.note ? `${m.note}\n` : ''}${location.origin + location.pathname}#/termine`)}`,
+    'END:VEVENT', 'END:VCALENDAR',
+  ].filter(Boolean);
+  return new File([lines.join('\r\n')], `guinness-${start.toISOString().slice(0, 10)}.ics`, { type: 'text/calendar' });
+}
+
+async function shareFileOrDownload(file, title) {
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function shareMeetup(m) {
+  const url = `${location.origin}${location.pathname}#/termine`;
+  const o = fixedOpt(m);
+  const text = m.status === 'fixed' && o
+    ? `🍺 ${m.title}: ${fmtOptDay(o.starts_at)}, ${fmtOptTime(o.starts_at)} Uhr${m.pub_id ? ` im ${pubName(m.pub_id)}` : ''}. Bist du dabei?`
+    : `🍺 ${m.title} – wann passt's dir? Stimm hier ab:`;
+  if (navigator.share) {
+    try { await navigator.share({ title: m.title, text, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  try { await navigator.clipboard.writeText(`${text} ${url}`); toast('Text kopiert – jetzt z. B. in WhatsApp einfügen'); } catch { toast(url); }
+}
+
+function openMeetupEditor() {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const days = Array.from({ length: 14 }, (_, i) => { const d = new Date(today); d.setDate(d.getDate() + i); return d; });
+  let pubId = currentPub() || null;
+  const custom = [];
+  const m = openModal(`
+    <h2>Neuer Termin</h2>
+    <form class="stack" id="meet-form">
+      <label>Titel <input name="title" maxlength="80" placeholder="Guinness-Abend" autocomplete="off"></label>
+      <div><span class="field-label">Mögliche Tage</span>
+        <div class="day-chips">${days.map((d, i) => `<button type="button" class="day-chip" data-i="${i}"><small>${i === 0 ? 'Heute' : i === 1 ? 'Morgen' : d.toLocaleDateString('de-AT', { weekday: 'short' }).replace('.', '')}</small><b>${d.getDate()}.${d.getMonth() + 1}.</b></button>`).join('')}</div>
+      </div>
+      <div class="row two">
+        <label>Uhrzeit <input type="time" name="time" value="19:00" required></label>
+        <label>Pub (optional) <button type="button" class="pick-pub" id="pick-pub">${ICON.pin}<span>${pubId ? esc(pubName(pubId)) : 'Kein Pub'}</span></button></label>
+      </div>
+      <details class="custom-dates"><summary>Anderes Datum / andere Uhrzeit</summary>
+        <div class="row"><input type="datetime-local" name="custom"><button type="button" class="btn sm" id="add-custom">+</button></div>
+        <ul class="custom-list" id="custom-list"></ul>
+      </details>
+      <label>Notiz (optional) <input name="note" maxlength="500" placeholder="z. B. Wer reserviert?"></label>
+      <p class="muted small" id="meet-summary">Wähl einen oder mehrere Tage. Bei nur einem Termin ist er gleich fixiert.</p>
+      <div class="row">
+        <button type="button" class="btn ghost" data-close>Abbrechen</button>
+        <button class="btn primary" id="meet-save">Erstellen</button>
+      </div>
+    </form>`);
+  const form = m.el.querySelector('#meet-form');
+  const chosen = new Set();
+  const optionDates = () => {
+    const [hh, mm] = (form.time.value || '19:00').split(':').map(Number);
+    const list = [...chosen].map((i) => { const d = new Date(days[i]); d.setHours(hh, mm, 0, 0); return d; });
+    return [...list, ...custom].filter((d, i, a) => a.findIndex((x) => x.getTime() === d.getTime()) === i).sort((a, b) => a - b);
+  };
+  const summary = () => {
+    const n = optionDates().length;
+    m.el.querySelector('#meet-summary').textContent = !n ? 'Wähl einen oder mehrere Tage. Bei nur einem Termin ist er gleich fixiert.'
+      : n === 1 ? 'Ein Termin – wird direkt fixiert, alle sagen nur zu oder ab.' : `${n} Termine zur Abstimmung.`;
+    m.el.querySelector('#meet-save').textContent = n === 1 ? 'Termin fixieren' : 'Abstimmung starten';
+  };
+  m.el.querySelectorAll('.day-chip').forEach((b) => {
+    b.onclick = () => { const i = Number(b.dataset.i); chosen.has(i) ? chosen.delete(i) : chosen.add(i); b.classList.toggle('on', chosen.has(i)); summary(); };
+  });
+  form.time.addEventListener('input', summary);
+  const $custom = m.el.querySelector('#custom-list');
+  const paintCustom = () => {
+    $custom.innerHTML = custom.map((d, i) => `<li>${fmtOptDay(d)} · ${fmtOptTime(d)} <button type="button" class="icon-btn" data-rm="${i}" aria-label="Entfernen">${ICON.close}</button></li>`).join('');
+    summary();
+  };
+  m.el.querySelector('#add-custom').onclick = () => {
+    const v = form.custom.value;
+    if (!v) return;
+    const d = new Date(v);
+    if (d < new Date()) return toast('Das liegt in der Vergangenheit', { kind: 'error' });
+    custom.push(d); form.custom.value = ''; paintCustom();
+  };
+  $custom.addEventListener('click', (e) => { const b = e.target.closest('[data-rm]'); if (b) { custom.splice(Number(b.dataset.rm), 1); paintCustom(); } });
+  m.el.querySelector('#pick-pub').onclick = () => openPubPicker({
+    title: 'Wo trefft ihr euch?', selectedId: pubId,
+    onSelect: (id) => { pubId = id; m.el.querySelector('#pick-pub span').textContent = id ? pubName(id) : 'Kein Pub'; },
+  });
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const dates = optionDates().filter((d) => d.getTime() > Date.now() - 2 * 3600e3);
+    if (!dates.length) return toast('Bitte mindestens einen Tag wählen', { kind: 'error' });
+    const btn = m.el.querySelector('#meet-save');
+    btn.disabled = true;
+    state.lastLocalWrite = Date.now();
+    try {
+      const { data: meet, error } = await sb.from('meetups').insert({
+        title: form.title.value.trim() || 'Guinness-Abend',
+        note: form.note.value.trim() || null,
+        pub_id: pubId, created_by: state.me.id,
+      }).select().single();
+      if (error) throw error;
+      const { data: opts, error: e2 } = await sb.from('meetup_options')
+        .insert(dates.map((d) => ({ meetup_id: meet.id, starts_at: d.toISOString(), created_by: state.me.id }))).select();
+      if (e2) { await sb.from('meetups').delete().eq('id', meet.id); throw e2; }
+      // wer vorschlägt, ist dabei
+      await sb.from('meetup_votes').upsert(opts.map((o) => ({ option_id: o.id, user_id: state.me.id, vote: 2 })), { onConflict: 'option_id,user_id' });
+      if (opts.length === 1) await sb.from('meetups').update({ status: 'fixed', fixed_option_id: opts[0].id }).eq('id', meet.id);
+      m.close();
+      toast(opts.length === 1 ? 'Termin fixiert 📅' : 'Abstimmung gestartet 🗳️');
+      await loadMeetups();
+      if (currentRoute() === 'termine') rerender(); else location.hash = '#/termine';
+      const created = state.meetups.find((x) => x.id === meet.id);
+      if (created) setTimeout(() => { if (confirm('Gleich mit der Runde teilen (z. B. WhatsApp)?')) shareMeetup(created); }, 400);
+    } catch (err) { btn.disabled = false; fail(err); }
+  };
+  summary();
+}
+
+function openAddOption(mt) {
+  const m = openModal(`
+    <h2>Termin vorschlagen</h2>
+    <form class="stack" id="opt-form">
+      <label>Datum & Uhrzeit <input type="datetime-local" name="when" required></label>
+      <div class="row"><button type="button" class="btn ghost" data-close>Abbrechen</button><button class="btn primary">Hinzufügen</button></div>
+    </form>`);
+  const f = m.el.querySelector('#opt-form');
+  const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(19, 0, 0, 0);
+  f.when.value = toLocalInput(d);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const when = new Date(f.when.value);
+    if (isNaN(when) || when < new Date()) return toast('Bitte einen Zeitpunkt in der Zukunft', { kind: 'error' });
+    state.lastLocalWrite = Date.now();
+    const { data, error } = await sb.from('meetup_options').insert({ meetup_id: mt.id, starts_at: when.toISOString(), created_by: state.me.id }).select().single();
+    if (error) return fail(error.code === '23505' ? new Error('Diesen Termin gibt es schon') : error);
+    await sb.from('meetup_votes').upsert({ option_id: data.id, user_id: state.me.id, vote: 2 }, { onConflict: 'option_id,user_id' });
+    m.close();
+    toast('Termin hinzugefügt');
+    await loadMeetups();
+    rerender();
+  };
+}
+
+async function viewMeetups(alive) {
+  const all = await loadMeetups();
+  await ensureKnown(all.flatMap((m) => [{ user_id: m.created_by, pub_id: m.pub_id }, ...m.options.flatMap((o) => o.votes)]));
+  if (!alive()) return;
+  const byKind = { fixed: [], open: [], past: [] };
+  for (const m of all) byKind[meetupKind(m)].push(m);
+  const startOf = (m) => new Date((fixedOpt(m) || m.options[0])?.starts_at || m.created_at).getTime();
+  byKind.fixed.sort((a, b) => startOf(a) - startOf(b));
+  byKind.open.sort((a, b) => Number(needsMyVote(b)) - Number(needsMyVote(a)) || b.created_at.localeCompare(a.created_at));
+  byKind.past.sort((a, b) => startOf(b) - startOf(a));
+
+  $view.innerHTML = `
+    <section class="meetups">
+      <div class="page-head"><h1 class="page-title">Termine</h1><button class="btn primary sm" id="new-meet">+ Neuer Termin</button></div>
+      ${!all.length ? `<div class="empty">${pintSvg('big')}<p>Noch keine Termine.<br>Schlag den nächsten Guinness-Abend vor!</p></div>` : ''}
+      ${byKind.fixed.length ? `<h2 class="sec-title">Fixiert</h2>${byKind.fixed.map(meetupCard).join('')}` : ''}
+      ${byKind.open.length ? `<h2 class="sec-title">Abstimmungen</h2>${byKind.open.map(meetupCard).join('')}` : ''}
+      ${byKind.past.length ? `<details class="past-wrap"><summary>Vergangen (${byKind.past.length})</summary>${byKind.past.slice(0, 15).map(meetupCard).join('')}</details>` : ''}
+    </section>`;
+
+  document.getElementById('new-meet').onclick = () => openMeetupEditor();
+  const find = (el) => state.meetups.find((m) => m.id === Number(el.closest('[data-m]')?.dataset.m));
+
+  $view.querySelector('.meetups').addEventListener('click', async (e) => {
+    const t = e.target.closest('button');
+    if (!t) return;
+    const m = find(t);
+    if (!m) return;
+
+    if (t.dataset.vote !== undefined) {
+      const optId = Number(t.dataset.opt);
+      const o = m.options.find((x) => x.id === optId);
+      const v = Number(t.dataset.vote);
+      const prev = myVoteOn(o);
+      const next = prev === v ? null : v;
+      o.votes = o.votes.filter((x) => x.user_id !== state.me.id);
+      if (next !== null) o.votes.push({ option_id: optId, user_id: state.me.id, vote: next });
+      t.closest('.meet').outerHTML = meetupCard(m);
+      updateMeetupBadge();
+      navigator.vibrate?.(12);
+      state.lastLocalWrite = Date.now();
+      const { error } = next === null
+        ? await sb.from('meetup_votes').delete().eq('option_id', optId).eq('user_id', state.me.id)
+        : await sb.from('meetup_votes').upsert({ option_id: optId, user_id: state.me.id, vote: next, updated_at: new Date().toISOString() }, { onConflict: 'option_id,user_id' });
+      if (error) { fail(error); rerender(); }
+      return;
+    }
+    if (t.dataset.fix) {
+      const o = m.options.find((x) => x.id === Number(t.dataset.fix));
+      if (!confirm(`${fmtOptDay(o.starts_at)}, ${fmtOptTime(o.starts_at)} Uhr fixieren?`)) return;
+      state.lastLocalWrite = Date.now();
+      const { error } = await sb.from('meetups').update({ status: 'fixed', fixed_option_id: o.id }).eq('id', m.id);
+      if (error) return fail(error);
+      toast('Termin fixiert 📅');
+      await loadMeetups(); rerender();
+      if (confirm('Der Runde Bescheid geben (Teilen)?')) shareMeetup(state.meetups.find((x) => x.id === m.id) || m);
+      return;
+    }
+    if (t.hasAttribute('data-reopen')) {
+      state.lastLocalWrite = Date.now();
+      const { error } = await sb.from('meetups').update({ status: 'open', fixed_option_id: null }).eq('id', m.id);
+      if (error) return fail(error);
+      await loadMeetups(); rerender();
+      return;
+    }
+    if (t.hasAttribute('data-addopt')) return openAddOption(m);
+    if (t.hasAttribute('data-share')) return shareMeetup(m);
+    if (t.hasAttribute('data-ics')) { const o = fixedOpt(m); if (o) shareFileOrDownload(icsFile(m, o), m.title).catch(fail); return; }
+    if (t.hasAttribute('data-del')) {
+      const past = meetupKind(m) === 'past';
+      if (!confirm(past ? 'Termin löschen?' : 'Termin absagen? Alle sehen ihn dann als abgesagt.')) return;
+      state.lastLocalWrite = Date.now();
+      const { error } = past
+        ? await sb.from('meetups').delete().eq('id', m.id)
+        : await sb.from('meetups').update({ status: 'cancelled' }).eq('id', m.id);
+      if (error) return fail(error);
+      toast(past ? 'Gelöscht' : 'Abgesagt');
+      await loadMeetups(); rerender();
+    }
+  });
+}
+
+/* ============================================================
    Ansicht: Pub
    ============================================================ */
 async function viewPub(alive, arg) {
@@ -2333,7 +2769,7 @@ async function init() {
         state.pubs = new Map();
         if (session) { try { await loadMe(); } catch (e) { fail(e); } }
         if (!session) location.hash = '';
-        if (state.me) { startLive(); flushQueue(); }
+        if (state.me) { startLive(); flushQueue(); loadMeetups().catch(() => {}); }
         route();
       }
     }, 0);
@@ -2345,7 +2781,11 @@ async function init() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flushQueue(); });
   setInterval(() => { if (myQueue().length) flushQueue(); }, 20000);
 
-  if (state.me && !state.offlineOnly) { startLive(); flushQueue(); }
+  if (state.me && !state.offlineOnly) {
+    startLive(); flushQueue();
+    state.meetups = lsGet('cache:meetups', []) || [];
+    loadMeetups().then(() => { if (currentRoute() === 'track' && !overlayOpen()) rerender(); }).catch(() => {});
+  }
   route();
 }
 
