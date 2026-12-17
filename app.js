@@ -354,13 +354,18 @@ function gStarsInput(selected = 0, act = 'rate') {
 }
 
 function gRow(p) {
-  const mine = p.ratings.find((r) => r.user_id === state.me.id)?.score || 0;
-  const n = p.ratings.length;
-  const names = p.ratings.map((r) => `${prof(r.user_id).username}: ${r.score}`).join(', ');
+  const own = p.user_id === state.me.id;
+  const list = p.ratings.filter((r) => r.user_id !== p.user_id); // Selbstbewertungen zählen nicht
+  const mine = list.find((r) => r.user_id === state.me.id)?.score || 0;
+  const n = list.length;
+  const names = list.map((r) => `${prof(r.user_id).username}: ${r.score}`).join(', ');
+  const avg = avgOf(list);
   return `<div class="gsplit">
     <span class="g-label">Split the G</span>
-    ${gStarsInput(mine)}
-    <span class="g-avg" title="${esc(names)}">${n ? `Ø <b>${fmtScore(avgOf(p.ratings))}</b> · ${n}` : 'noch offen'}</span>
+    ${own
+      ? `<span class="g-stars readonly" title="Dein Foto bewerten die anderen">${[1, 2, 3, 4, 5].map((v) => `<span class="g-star ${n && v <= Math.round(avg) ? 'on' : ''}">★</span>`).join('')}</span>`
+      : gStarsInput(mine)}
+    <span class="g-avg" title="${esc(names)}">${n ? `Ø <b>${fmtScore(avg)}</b> · ${n}` : own ? 'bewerten die anderen' : 'noch offen'}</span>
   </div>`;
 }
 
@@ -480,23 +485,12 @@ function openComposer(file, { pint } = {}) {
         <label>Wann? <input type="datetime-local" name="when" value="${toLocalInput(new Date())}" max="${toLocalInput(new Date())}"></label>
         <label>Preis (€) <input name="price" inputmode="decimal" value="${priceInput(myPrice())}"></label>
       </div>`}
-      <div class="g-self"><span class="field-label">Split the G? <span class="muted" id="g-self-label">optional</span></span>${gStarsInput(0, 'self')}</div>
       <p class="muted small">${attach ? 'Wird an dein letztes Guinness gehängt – zählt nicht doppelt.' : `Zählt automatisch als +1 Guinness${pubId ? ` · ${esc(pubName(pubId))}` : ''}.`}</p>
       <div class="row">
         <button class="btn ghost" data-close>Abbrechen</button>
         <button class="btn primary" id="post">Posten</button>
       </div>
     </div>`, { onClose: () => URL.revokeObjectURL(preview) });
-
-  let selfScore = 0;
-  m.el.querySelector('.g-self').addEventListener('click', (e) => {
-    const b = e.target.closest('[data-act=self]');
-    if (!b) return;
-    const v = Number(b.dataset.v);
-    selfScore = selfScore === v ? 0 : v;
-    m.el.querySelectorAll('.g-self .g-star').forEach((s) => s.classList.toggle('on', Number(s.dataset.v) <= selfScore));
-    m.el.querySelector('#g-self-label').textContent = selfScore ? G_LABELS[selfScore] : 'optional';
-  });
 
   const btn = m.el.querySelector('#post');
   btn.onclick = async () => {
@@ -518,14 +512,12 @@ function openComposer(file, { pint } = {}) {
       if (attach) {
         const { error } = await sb.from('pints').update({ photo_path: path, caption }).eq('id', pint.id);
         if (error) throw error;
-        if (selfScore) await saveRating(pint.id, selfScore).catch(fail);
       } else {
         const whenVal = m.el.querySelector('[name=when]').value;
         let when = whenVal ? new Date(whenVal) : new Date();
         if (when > new Date()) when = new Date();
         const recent = Date.now() - when.getTime() < 8 * 3600e3;
-        const created = await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price, pub_id: recent ? pubId : null });
-        if (selfScore) await saveRating(created.id, selfScore).catch(fail);
+        await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price, pub_id: recent ? pubId : null });
       }
       m.close();
       toast(attach ? 'Foto hinzugefügt 📸' : 'Gepostet – +1 Guinness 🍺');
@@ -1352,6 +1344,7 @@ async function viewFeed(alive) {
   };
 
   async function rate(p, v) {
+    if (p.user_id === state.me.id) return toast('Dein eigenes Foto bewerten die anderen 😉');
     const before = p.ratings;
     const mine = before.find((r) => r.user_id === state.me.id)?.score || 0;
     const score = mine === v ? 0 : v;
@@ -1533,6 +1526,7 @@ function computeG(rows) {
   const photos = new Map();
   for (const r of rows) {
     const pi = r.pints || {};
+    if (r.user_id && r.user_id === pi.user_id) continue; // Selbstbewertung
     let ph = photos.get(r.pint_id);
     if (!ph) photos.set(r.pint_id, (ph = { id: r.pint_id, owner: pi.user_id, photo_path: pi.photo_path, drunk_at: pi.drunk_at, pub_id: pi.pub_id, scores: [] }));
     ph.scores.push(Number(r.score));
@@ -1788,7 +1782,11 @@ async function buildWrapped(year, rows) {
   if (photoRows.length) {
     const ratings = await fetchRatings(photoRows.map((r) => r.id)).catch(() => []);
     const per = new Map();
-    for (const r of ratings) { if (!per.has(r.pint_id)) per.set(r.pint_id, []); per.get(r.pint_id).push(Number(r.score)); }
+    for (const r of ratings) {
+      if (r.user_id === meId) continue; // Selbstbewertung
+      if (!per.has(r.pint_id)) per.set(r.pint_id, []);
+      per.get(r.pint_id).push(Number(r.score));
+    }
     const rated = photoRows.filter((r) => per.has(r.id)).map((r) => {
       const sc = per.get(r.id);
       return { ...r, n: sc.length, avg: sc.reduce((a, b) => a + b, 0) / sc.length };
@@ -2561,7 +2559,8 @@ async function viewPub(alive, arg) {
 
   const rows = await fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, price, photo_path').eq('pub_id', id).order('id'));
   const photos = rows.filter((r) => r.photo_path).sort((a, b) => new Date(b.drunk_at) - new Date(a.drunk_at));
-  const ratings = photos.length ? await fetchRatings(photos.map((r) => r.id)) : [];
+  const owners = new Map(photos.map((r) => [r.id, r.user_id]));
+  const ratings = (photos.length ? await fetchRatings(photos.map((r) => r.id)) : []).filter((r) => r.user_id !== owners.get(r.pint_id));
   await ensureKnown(rows);
   if (!alive()) return;
 

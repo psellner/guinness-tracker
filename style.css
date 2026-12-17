@@ -645,3 +645,5 @@ h3 .small { font: 500 12px var(--body); }
 .toggle input:checked + i { background: rgba(143, 194, 122, 0.35); border-color: rgba(143, 194, 122, 0.6); }
 .toggle input:checked + i::after { transform: translateX(18px); background: #e7f4e0; }
 .toggle input:focus-visible + i { outline: 2px solid var(--gold); outline-offset: 2px; }
+.g-stars.readonly .g-star { padding: 4px 3px; font-size: 22px; line-height: 1; color: rgba(239, 227, 200, 0.18); }
+.g-stars.readonly .g-star.on { color: var(--gold); opacity: 0.7; }

@@ -209,16 +209,21 @@ drop policy if exists "g_ratings_select" on public.g_ratings;
 create policy "g_ratings_select" on public.g_ratings for select to authenticated
   using (public.is_member());
 
+-- eigene Fotos kann man nicht bewerten
 drop policy if exists "g_ratings_insert_own" on public.g_ratings;
 create policy "g_ratings_insert_own" on public.g_ratings for insert to authenticated
   with check (
     user_id = auth.uid() and public.is_member()
-    and exists (select 1 from public.pints p where p.id = pint_id and p.photo_path is not null)
+    and exists (select 1 from public.pints p where p.id = pint_id and p.photo_path is not null and p.user_id <> auth.uid())
   );
 
 drop policy if exists "g_ratings_update_own" on public.g_ratings;
 create policy "g_ratings_update_own" on public.g_ratings for update to authenticated
-  using (user_id = auth.uid()) with check (user_id = auth.uid());
+  using (user_id = auth.uid())
+  with check (
+    user_id = auth.uid()
+    and exists (select 1 from public.pints p where p.id = pint_id and p.user_id <> auth.uid())
+  );
 
 drop policy if exists "g_ratings_delete_own" on public.g_ratings;
 create policy "g_ratings_delete_own" on public.g_ratings for delete to authenticated
