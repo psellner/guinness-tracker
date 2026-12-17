@@ -1,6 +1,6 @@
 // Service Worker: macht die App installierbar und startbar ohne Netz.
 // Daten (Supabase) laufen nie über den Cache.
-const CACHE = 'slainte-v6';
+const CACHE = 'slainte-v7';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.json', './icons/icon.svg'];
 const CDN = ['cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 

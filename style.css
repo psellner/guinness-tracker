@@ -531,3 +531,6 @@ h3 .small { font: 500 12px var(--body); }
 .photo-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .photo-grid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 10px; display: block; background: #000; }
 .pubpage > .link { margin-top: 4px; }
+/* OSM-Kacheln dunkel einfärben, passend zum Design */
+.map .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.82) contrast(0.92) saturate(0.55); }
+.map .leaflet-container, .map.leaflet-container { background: #1a1714; }

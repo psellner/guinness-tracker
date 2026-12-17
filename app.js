@@ -563,7 +563,7 @@ function mapsLink(p) {
     : `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lng}`;
 }
 
-/* ---------- Karte (Leaflet + OpenStreetMap/CARTO) ---------- */
+/* ---------- Karte (Leaflet + OpenStreetMap) ---------- */
 let leafletP;
 function loadLeaflet() {
   if (window.L) return Promise.resolve(window.L);
@@ -585,9 +585,9 @@ async function renderMap(el, points, { zoom = 16, me = null } = {}) {
     const L = await loadLeaflet();
     if (!el.isConnected) return null;
     const map = L.map(el, { zoomControl: false, scrollWheelZoom: false, attributionControl: true });
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · © <a href="https://carto.com/attributions">CARTO</a>',
-      subdomains: 'abcd', maxZoom: 19,
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      maxZoom: 19,
     }).addTo(map);
     const latlngs = [];
     for (const pt of points) {
