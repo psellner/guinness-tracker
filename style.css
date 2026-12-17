@@ -647,3 +647,8 @@ h3 .small { font: 500 12px var(--body); }
 .toggle input:focus-visible + i { outline: 2px solid var(--gold); outline-offset: 2px; }
 .g-stars.readonly .g-star { padding: 4px 3px; font-size: 22px; line-height: 1; color: rgba(239, 227, 200, 0.18); }
 .g-stars.readonly .g-star.on { color: var(--gold); opacity: 0.7; }
+
+/* Version */
+.version { text-align: center; color: var(--muted); font-size: 12px; margin: 22px 0 0; }
+.version b { color: var(--text); font-weight: 600; }
+.version .link { display: block; width: auto; margin: 4px auto 0; font-size: 12px; }

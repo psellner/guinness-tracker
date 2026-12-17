@@ -1,7 +1,8 @@
 // Service Worker: macht die App installierbar und startbar ohne Netz.
 // Daten (Supabase) laufen nie über den Cache.
-const CACHE = 'slainte-v12';
-const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.json', './icons/icon.svg'];
+importScripts('./version.js');
+const CACHE = `slainte-${self.APP_VERSION || 'dev'}`;
+const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './version.js', './manifest.json', './icons/icon.svg'];
 const CDN = ['cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
 self.addEventListener('install', (e) => {

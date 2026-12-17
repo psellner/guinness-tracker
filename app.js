@@ -18,6 +18,9 @@ const WEEKDAYS_LONG = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag'
 const LITERS = Number(PINT_LITERS) || 0.5;
 const DEFAULT_PRICE = Number.isFinite(Number(CFG.DEFAULT_PRICE)) ? Number(CFG.DEFAULT_PRICE) : 5.9;
 const GROUP = GROUP_NAME || 'Guinness Crew';
+const APP_VERSION = window.APP_VERSION || 'dev';
+const APP_BUILD = window.APP_BUILD || '';
+console.info(`Sláinte v${APP_VERSION} (${APP_BUILD})`);
 
 const configured =
   /^https:\/\//.test(SUPABASE_URL || '') && !String(SUPABASE_URL).includes('DEIN-PROJEKT') &&
@@ -777,13 +780,14 @@ async function suggestPub(alive) {
       <button class="icon-btn" id="sg-no" aria-label="Später">${ICON.close}</button>
     </div>`;
     slot.querySelector('#sg-save').onclick = async (e) => {
-      e.currentTarget.disabled = true;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try {
         const pos = await getPosition({ maximumAge: 0 });
         await updatePub(cur, { lat: pos.lat, lng: pos.lng });
         toast(`📍 Standort für ${pub.name} gespeichert`);
         slot.innerHTML = '';
-      } catch (err) { e.currentTarget.disabled = false; fail(err); }
+      } catch (err) { btn.disabled = false; fail(err); }
     };
     slot.querySelector('#sg-no').onclick = () => { lsSet('pub-loc-off', `${cur}:${dayKey(new Date())}`); slot.innerHTML = ''; };
     return;
@@ -1200,9 +1204,10 @@ async function viewTrack(alive) {
   document.getElementById('install-x')?.addEventListener('click', () => { lsSet('install-dismissed', true); document.getElementById('install').remove(); });
   document.getElementById('push-x')?.addEventListener('click', () => { lsSet('push-prompt-off', true); document.getElementById('push-prompt').remove(); });
   document.getElementById('push-on')?.addEventListener('click', async (e) => {
-    e.currentTarget.disabled = true;
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try { await enablePush(); toast('Benachrichtigungen aktiv 🔔'); document.getElementById('push-prompt')?.remove(); }
-    catch (err) { e.currentTarget.disabled = false; fail(err); }
+    catch (err) { btn.disabled = false; fail(err); }
   });
   document.getElementById('install-btn')?.addEventListener('click', async () => {
     const prompt = state.installPrompt;
@@ -2690,6 +2695,9 @@ async function viewMe(alive) {
       </section>
 
       <button class="btn ghost danger" id="logout">Abmelden</button>
+
+      <p class="version">Sláinte <b>v${APP_VERSION}</b>${APP_BUILD ? ` · ${new Date(APP_BUILD).toLocaleDateString('de-AT')}` : ''}
+        <button class="link" id="check-update">Nach Update suchen</button></p>
     </section>`;
 
   const $list = document.getElementById('my-list');
@@ -2787,6 +2795,16 @@ async function viewMe(alive) {
     await sb.auth.signOut();
   };
 
+  document.getElementById('check-update').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.textContent = 'Suche …';
+    const latest = await latestVersion();
+    if (!latest) { btn.textContent = 'Keine Verbindung'; return; }
+    if (latest === APP_VERSION) { btn.textContent = 'Du hast die neueste Version ✓'; return; }
+    btn.textContent = `v${latest} wird geladen …`;
+    reloadToLatest();
+  };
+
   // Benachrichtigungen
   const $ns = document.getElementById('notif-status');
   const paintNotif = async () => {
@@ -2804,20 +2822,22 @@ async function viewMe(alive) {
       $ns.innerHTML = `<p class="notif-on">✓ Aktiv auf diesem Gerät</p>
         <div class="row"><button class="btn sm" id="push-test">Test senden</button><button class="btn ghost sm" id="push-off">Hier ausschalten</button></div>`;
       document.getElementById('push-test').onclick = async (e) => {
-        e.currentTarget.disabled = true;
+        const btn = e.currentTarget;
+        btn.disabled = true;
         try {
           await saveSubscription(sub);
           const { data, error } = await sb.functions.invoke('push', { body: { type: 'test' } });
           if (error) throw error;
           toast(data?.sent ? 'Test verschickt – gleich sollte er ankommen 🔔' : 'Kein Gerät erreicht – bitte aus- und wieder einschalten.', data?.sent ? {} : { kind: 'error' });
-        } catch (err) { fail(err); } finally { e.currentTarget.disabled = false; }
+        } catch (err) { fail(err); } finally { btn.disabled = false; }
       };
       document.getElementById('push-off').onclick = async () => { try { await disablePush(); toast('Auf diesem Gerät ausgeschaltet'); paintNotif(); } catch (err) { fail(err); } };
     } else {
       $ns.innerHTML = '<button class="btn primary" id="push-enable">🔔 Benachrichtigungen aktivieren</button>';
       document.getElementById('push-enable').onclick = async (e) => {
-        e.currentTarget.disabled = true;
-        try { await enablePush(); toast('Benachrichtigungen aktiv 🔔'); paintNotif(); } catch (err) { e.currentTarget.disabled = false; fail(err); }
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try { await enablePush(); toast('Benachrichtigungen aktiv 🔔'); paintNotif(); } catch (err) { btn.disabled = false; fail(err); }
       };
     }
   };
@@ -2832,6 +2852,33 @@ async function viewMe(alive) {
       lsSet('cache:me', data);
     };
   });
+}
+
+/* ============================================================
+   Version & Updates
+   ============================================================ */
+async function latestVersion() {
+  try {
+    const res = await fetch(`version.js?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    return (await res.text()).match(/APP_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || null;
+  } catch { return null; }
+}
+async function reloadToLatest() {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    await reg?.update();
+  } catch { /* egal */ }
+  location.reload();
+}
+let lastUpdateCheck = 0;
+async function checkForUpdate() {
+  if (Date.now() - lastUpdateCheck < 10 * 60e3 || navigator.onLine === false) return;
+  lastUpdateCheck = Date.now();
+  const latest = await latestVersion();
+  if (latest && latest !== APP_VERSION && !overlayOpen()) {
+    toast(`Neue Version v${latest} verfügbar`, { action: { label: 'Neu laden', fn: reloadToLatest } });
+  }
 }
 
 /* ============================================================
@@ -2918,7 +2965,8 @@ async function init() {
   window.addEventListener('hashchange', () => route());
   window.addEventListener('online', goOnline);
   window.addEventListener('offline', () => { updateNetbar(); if (currentRoute() === 'track' && !overlayOpen()) rerender(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flushQueue(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flushQueue(); checkForUpdate(); } });
+  setTimeout(checkForUpdate, 4000);
   setInterval(() => { if (myQueue().length) flushQueue(); }, 20000);
 
   if (state.me && !state.offlineOnly) {

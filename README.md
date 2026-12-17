@@ -60,10 +60,15 @@ Die App zeigt diesen Hinweis beim ersten Öffnen auch selbst an.
 - **Updates:** Der Service Worker lädt immer zuerst die neue Version aus dem Netz. Nach einem Push genügt ein Neustart der App.
 - **Lokal testen:** `python3 -m http.server` im Ordner starten und `http://localhost:8000` unter *Redirect URLs* ergänzen.
 
+## Version
+Die aktuelle Version steht in `version.js` (`APP_VERSION`) und wird in der App unter **„Ich“** ganz unten angezeigt. Bei jeder Änderung hochzählen: Die App erkennt dann eine neuere Version auf dem Server und bietet „Neu laden“ an; der Service Worker nutzt die Version als Cache-Namen.
+
 ## Dateien
 | Datei | Zweck |
 |---|---|
 | `index.html`, `style.css`, `app.js` | Die App (Vanilla JS, kein Build-Schritt) |
-| `config.js` | Supabase-Zugang, Gruppenname, Liter pro Guinness |
+| `config.js` | Supabase-Zugang, Gruppenname, Liter pro Guinness, Standardpreis, Push-Schlüssel (öffentlich) |
+| `version.js` | Versionsnummer der App |
+| `supabase/functions/push/` | Edge Function für Push-Benachrichtigungen |
 | `schema.sql` | Tabellen, Sicherheitsregeln, Foto-Bucket |
 | `manifest.json`, `sw.js`, `icons/` | PWA: Installation auf dem Handy |
