@@ -1,0 +1,60 @@
+# Sláinte – Guinness-Tracker für die Freundesrunde
+
+Statische Web-App (PWA) für GitHub Pages. Login, Daten und Fotos laufen über **Supabase** (Gratis-Tarif).
+
+**Funktionen**
+- Jede:r hat ein eigenes Konto (E-Mail + Passwort). Beitreten geht nur mit dem **Gruppen-Code**.
+- **+1 Guinness** mit einem Tipp, inkl. „Rückgängig“, Nachtragen und Löschen
+- **Feed** mit Fotos: Jedes gepostete Foto zählt automatisch als **+1 Guinness**. Fotos lassen sich auch an das gerade getrackte Guinness hängen, dann zählt es nicht doppelt. „Sláinte“-Reaktion per Button oder Doppeltipp.
+- **Statistik pro Jahr:** Rangliste, Liter, Abende, Monats- und Wochentagsverteilung, Auszeichnungen (Rekordabend, Stammgast, Foto-König:in …) und eine Hochrechnung
+- Ein Abend zählt bis 6 Uhr früh, d. h. das 1-Uhr-Guinness gehört noch zum Freitag.
+- Installierbar auf dem Handy („Zum Home-Bildschirm“), startet dann im Vollbild wie eine App
+
+---
+
+## Einrichtung (ca. 15 Minuten)
+
+### 1. Supabase-Projekt
+1. Auf [supabase.com](https://supabase.com) ein kostenloses Projekt anlegen (Region z. B. Frankfurt).
+2. **SQL Editor** öffnen, den Inhalt von `schema.sql` einfügen und **vorher den Gruppen-Code ändern** (`'SLAINTE-2027'`). Danach *Run*.
+3. **Authentication → URL Configuration**
+   - *Site URL:* `https://<dein-github-name>.github.io/<repo-name>/`
+   - Dieselbe URL auch unter *Redirect URLs* eintragen.
+4. Optional: Unter **Authentication → Providers → Email** die Option *Confirm email* ausschalten. Dann ist man nach der Registrierung sofort drin. Der Gruppen-Code schützt trotzdem vor Fremden.
+
+### 2. Konfiguration
+In **Project Settings → API** findest du die *Project URL* und den *anon* bzw. *publishable* Key. Beide in `config.js` eintragen, dazu den Gruppennamen.
+Der Key darf öffentlich im Repo stehen. Die Daten schützt die Row Level Security aus `schema.sql`.
+
+### 3. GitHub Pages
+1. Neues Repo anlegen und alle Dateien in das Hauptverzeichnis legen.
+2. **Settings → Pages → Build and deployment:** *Deploy from a branch*, Branch `main`, Ordner `/ (root)`.
+3. Nach ca. 1 Minute läuft die App unter `https://<name>.github.io/<repo>/`.
+
+### 4. Freunde einladen
+Link und Gruppen-Code weitergeben. Jede:r registriert sich, wählt Namen und Farbe und gibt den Code ein.
+
+**Aufs Handy holen**
+- **iPhone (Safari):** Teilen-Button → „Zum Home-Bildschirm“
+- **Android (Chrome):** Menü ⋮ → „App installieren“ bzw. „Zum Startbildschirm hinzufügen“
+
+Die App zeigt diesen Hinweis beim ersten Öffnen auch selbst an.
+
+---
+
+## Gut zu wissen
+- **Gruppen-Code ändern:** im SQL Editor
+  `update app_config set value = 'NEUER-CODE' where key = 'invite_code';`
+- **Fotos** werden im Browser auf max. 1600 px verkleinert (ca. 200–400 KB). 1 GB Gratis-Speicher reicht also für einige tausend Fotos.
+  Der Bucket ist *public*: Wer die exakte Bild-URL kennt, kann das Bild sehen. Auflisten oder Hochladen können nur Gruppenmitglieder.
+- **Supabase-Gratisprojekte** werden nach ca. einer Woche ohne Aktivität pausiert. Im Dashboard lassen sie sich mit einem Klick wieder starten. Bei regelmäßiger Nutzung passiert das nicht.
+- **Updates:** Der Service Worker lädt immer zuerst die neue Version aus dem Netz. Nach einem Push genügt ein Neustart der App.
+- **Lokal testen:** `python3 -m http.server` im Ordner starten und `http://localhost:8000` unter *Redirect URLs* ergänzen.
+
+## Dateien
+| Datei | Zweck |
+|---|---|
+| `index.html`, `style.css`, `app.js` | Die App (Vanilla JS, kein Build-Schritt) |
+| `config.js` | Supabase-Zugang, Gruppenname, Liter pro Guinness |
+| `schema.sql` | Tabellen, Sicherheitsregeln, Foto-Bucket |
+| `manifest.json`, `sw.js`, `icons/` | PWA: Installation auf dem Handy |

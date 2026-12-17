@@ -1,0 +1,149 @@
+-- ============================================================
+--  Sláinte – Guinness Tracker · Supabase Schema
+--  Komplett im Supabase SQL Editor ausführen (mehrfach ausführbar).
+-- ============================================================
+
+-- ---------- Gruppen-Code (nur serverseitig lesbar) ----------
+create table if not exists public.app_config (
+  key   text primary key,
+  value text not null
+);
+alter table public.app_config enable row level security;
+-- Absichtlich KEINE Policies: Clients können den Code weder lesen noch ändern.
+
+-- >>> HIER euren Gruppen-Code festlegen <<<
+insert into public.app_config (key, value) values ('invite_code', 'SLAINTE-2027')
+on conflict (key) do update set value = excluded.value;
+
+
+-- ---------- Tabellen ----------
+create table if not exists public.profiles (
+  id         uuid primary key references auth.users (id) on delete cascade,
+  username   text not null unique check (char_length(trim(username)) between 2 and 24),
+  color      text not null default '#caa553' check (color ~ '^#[0-9a-fA-F]{6}$'),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.pints (
+  id         bigint generated always as identity primary key,
+  user_id    uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  drunk_at   timestamptz not null default now(),
+  photo_path text,
+  caption    text check (caption is null or char_length(caption) <= 280),
+  created_at timestamptz not null default now()
+);
+create index if not exists pints_drunk_at_idx      on public.pints (drunk_at desc);
+create index if not exists pints_user_drunk_at_idx on public.pints (user_id, drunk_at desc);
+create index if not exists pints_photo_idx         on public.pints (drunk_at desc) where photo_path is not null;
+
+create table if not exists public.cheers (
+  pint_id    bigint not null references public.pints (id) on delete cascade,
+  user_id    uuid   not null default auth.uid() references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (pint_id, user_id)
+);
+
+
+-- ---------- Hilfsfunktionen ----------
+create or replace function public.is_member()
+returns boolean
+language sql stable security definer set search_path = public
+as $$
+  select exists (select 1 from public.profiles where id = auth.uid());
+$$;
+
+-- Beitreten: prüft den Gruppen-Code und legt das Profil an
+create or replace function public.join_group(p_code text, p_username text, p_color text default '#caa553')
+returns public.profiles
+language plpgsql security definer set search_path = public
+as $$
+declare
+  v_profile public.profiles;
+begin
+  if auth.uid() is null then
+    raise exception 'Nicht angemeldet';
+  end if;
+  if not exists (select 1 from public.app_config where key = 'invite_code' and value = trim(p_code)) then
+    raise exception 'Falscher Gruppen-Code';
+  end if;
+
+  insert into public.profiles (id, username, color)
+  values (auth.uid(), trim(p_username), coalesce(p_color, '#caa553'))
+  on conflict (id) do update set username = excluded.username, color = excluded.color
+  returning * into v_profile;
+
+  return v_profile;
+end;
+$$;
+
+revoke all on function public.join_group(text, text, text) from public, anon;
+grant execute on function public.join_group(text, text, text) to authenticated;
+
+
+-- ---------- Row Level Security ----------
+alter table public.profiles enable row level security;
+alter table public.pints    enable row level security;
+alter table public.cheers   enable row level security;
+
+drop policy if exists "profiles_select" on public.profiles;
+create policy "profiles_select" on public.profiles for select to authenticated
+  using (public.is_member() or id = auth.uid());
+
+drop policy if exists "profiles_update_own" on public.profiles;
+create policy "profiles_update_own" on public.profiles for update to authenticated
+  using (id = auth.uid()) with check (id = auth.uid());
+
+drop policy if exists "pints_select" on public.pints;
+create policy "pints_select" on public.pints for select to authenticated
+  using (public.is_member());
+
+drop policy if exists "pints_insert_own" on public.pints;
+create policy "pints_insert_own" on public.pints for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member() and drunk_at <= now() + interval '5 minutes');
+
+drop policy if exists "pints_update_own" on public.pints;
+create policy "pints_update_own" on public.pints for update to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+drop policy if exists "pints_delete_own" on public.pints;
+create policy "pints_delete_own" on public.pints for delete to authenticated
+  using (user_id = auth.uid());
+
+drop policy if exists "cheers_select" on public.cheers;
+create policy "cheers_select" on public.cheers for select to authenticated
+  using (public.is_member());
+
+drop policy if exists "cheers_insert_own" on public.cheers;
+create policy "cheers_insert_own" on public.cheers for insert to authenticated
+  with check (user_id = auth.uid() and public.is_member());
+
+drop policy if exists "cheers_delete_own" on public.cheers;
+create policy "cheers_delete_own" on public.cheers for delete to authenticated
+  using (user_id = auth.uid());
+
+
+-- ---------- Foto-Speicher ----------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('photos', 'photos', true, 5242880, array['image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do update
+  set public = excluded.public,
+      file_size_limit = excluded.file_size_limit,
+      allowed_mime_types = excluded.allowed_mime_types;
+
+-- Hochladen nur Mitglieder, nur in den eigenen Ordner <user-id>/...
+drop policy if exists "photos_insert_members" on storage.objects;
+create policy "photos_insert_members" on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'photos'
+    and (storage.foldername(name))[1] = auth.uid()::text
+    and public.is_member()
+  );
+
+-- (zum Löschen braucht Supabase zusätzlich select auf die eigenen Dateien)
+drop policy if exists "photos_select_own" on storage.objects;
+create policy "photos_select_own" on storage.objects for select to authenticated
+  using (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
+
+drop policy if exists "photos_delete_own" on storage.objects;
+create policy "photos_delete_own" on storage.objects for delete to authenticated
+  using (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
