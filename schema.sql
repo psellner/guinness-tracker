@@ -153,3 +153,43 @@ create policy "photos_select_own" on storage.objects for select to authenticated
 drop policy if exists "photos_delete_own" on storage.objects;
 create policy "photos_delete_own" on storage.objects for delete to authenticated
   using (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
+
+
+-- ---------- Pubs, Offline-Sync, Live-Updates ----------
+create table if not exists public.pubs (
+  id         bigint generated always as identity primary key,
+  name       text not null check (char_length(trim(name)) between 2 and 60),
+  created_by uuid not null default auth.uid() references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists pubs_name_unique on public.pubs (lower(trim(name)));
+alter table public.pubs enable row level security;
+
+drop policy if exists "pubs_select" on public.pubs;
+create policy "pubs_select" on public.pubs for select to authenticated
+  using (public.is_member());
+
+drop policy if exists "pubs_insert" on public.pubs;
+create policy "pubs_insert" on public.pubs for insert to authenticated
+  with check (created_by = auth.uid() and public.is_member());
+
+drop policy if exists "pubs_update_own" on public.pubs;
+create policy "pubs_update_own" on public.pubs for update to authenticated
+  using (created_by = auth.uid()) with check (created_by = auth.uid());
+
+alter table public.pints add column if not exists pub_id bigint references public.pubs (id) on delete set null;
+create index if not exists pints_pub_idx on public.pints (pub_id) where pub_id is not null;
+
+-- vom Gerät vergebene ID: verhindert Doppel-Einträge beim Offline-Sync
+alter table public.pints add column if not exists client_id uuid;
+create unique index if not exists pints_client_id_unique on public.pints (client_id);
+
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'pints') then
+    alter publication supabase_realtime add table public.pints;
+  end if;
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'cheers') then
+    alter publication supabase_realtime add table public.cheers;
+  end if;
+end $$;

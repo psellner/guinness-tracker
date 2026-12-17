@@ -9,10 +9,12 @@ const BUCKET = 'photos';
 const ROLLOVER_H = 6;           // Ein Abend zählt bis 6 Uhr früh
 const ATTACH_WINDOW_MIN = 60;   // So lange kann man ein Foto ans letzte Guinness hängen
 const FEED_PAGE = 8;
+const NET_TIMEOUT_MS = 9000;    // danach gilt ein Eintrag als offline und wird gemerkt
 const COLORS = ['#caa553', '#e06a52', '#5fb3a6', '#9a85e0', '#e48fb4', '#6fa8e4', '#9cc56c', '#e3a15a'];
 const MONTHS = ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'];
 const MONTHS_LONG = ['Jänner', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+const WEEKDAYS_LONG = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'];
 const LITERS = Number(PINT_LITERS) || 0.5;
 const DEFAULT_PRICE = Number.isFinite(Number(CFG.DEFAULT_PRICE)) ? Number(CFG.DEFAULT_PRICE) : 5.9;
 const GROUP = GROUP_NAME || 'Guinness Crew';
@@ -27,14 +29,20 @@ const state = {
   session: null,
   me: null,
   profiles: new Map(),
+  pubs: new Map(),
   statsYear: new Date().getFullYear(),
   installPrompt: null,
+  offlineOnly: false,   // App offline gestartet, Login wird nachgeholt
+  live: null,           // Realtime-Kanal
+  feedHook: null,       // Live-Updates für die offene Feed-Ansicht
+  lastLocalWrite: 0,
 };
 
 const $view = document.getElementById('view');
 const $tabbar = document.getElementById('tabbar');
 const $toast = document.getElementById('toast');
 const $modalRoot = document.getElementById('modal-root');
+const $netbar = document.getElementById('netbar');
 
 /* ============================================================
    Helfer
@@ -47,6 +55,10 @@ const fmtNum = (n, d = 0) => Number(n).toLocaleString('de-AT', { minimumFraction
 const fmtEur = (n, d = 2) => Number(n || 0).toLocaleString('de-DE', { style: 'currency', currency: 'EUR', minimumFractionDigits: d, maximumFractionDigits: d });
 const fmtEurShort = (n) => fmtEur(n, Math.abs(n) >= 1000 ? 0 : 2);
 const sumPrice = (rows) => rows.reduce((a, r) => a + (Number(r.price) || 0), 0);
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+  const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+}));
+
 function parsePrice(v) {
   const str = String(v ?? '').trim().replace(/\s|€/g, '').replace(',', '.');
   if (!str) return null;
@@ -54,17 +66,23 @@ function parsePrice(v) {
   return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n * 100) / 100 : null;
 }
 const priceInput = (n) => Number(n).toFixed(2).replace('.', ',');
+
+// kleine localStorage-Helfer (Storage kann in manchen Browsern fehlen)
+function lsGet(key, fallback = null) { try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); } catch { return fallback; } }
+function lsSet(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch { /* egal */ } }
+
 // Persönlicher Standardpreis (pro Gerät gemerkt)
-function myPrice() {
-  try { const v = parsePrice(localStorage.getItem('price')); return v ?? DEFAULT_PRICE; } catch { return DEFAULT_PRICE; }
-}
-function setMyPrice(n) { try { localStorage.setItem('price', String(n)); } catch { /* egal */ } }
+function myPrice() { const v = parsePrice(lsGet('price')); return v ?? DEFAULT_PRICE; }
+function setMyPrice(n) { lsSet('price', n); }
 
 const ICON = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V4.8c0-.4.4-.8.8-.8h4.4c.4 0 .8.4.8.8V7M6.5 7l.8 12.2c.1.9.8 1.8 1.8 1.8h5.8c1 0 1.7-.9 1.8-1.8L17.5 7"/></svg>',
   camera: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 8.5c0-1.1.9-2 2-2h1.8l1.4-2h5.6l1.4 2H18c1.1 0 2 .9 2 2V18c0 1.1-.9 2-2 2H6c-1.1 0-2-.9-2-2Z"/><circle cx="12" cy="13" r="3.6"/></svg>',
   share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3.5M8 7.5l4-4 4 4"/><path d="M7 11H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-1"/></svg>',
   close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 21s-6.5-6.1-6.5-11.2A6.5 6.5 0 0 1 12 3.3a6.5 6.5 0 0 1 6.5 6.5C18.5 14.9 12 21 12 21Z"/><circle cx="12" cy="9.8" r="2.3"/></svg>',
+  cloud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.2 9.5 4.3 4.3 0 0 0 7 18Z"/><path d="M4 4l16 16"/></svg>',
+  spark: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l1.9 5.6 5.6 1.9-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.9Z"/><path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8Z" opacity=".7"/></svg>',
 };
 
 // Ein "Abend" geht bis ROLLOVER_H Uhr früh
@@ -86,6 +104,7 @@ function ago(ts) {
 }
 const fmtDateTime = (ts) => new Date(ts).toLocaleString('de-AT', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const fmtDay = (key) => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('de-AT', { weekday: 'short', day: 'numeric', month: 'long' }); };
+const fmtShortDate = (ts) => new Date(ts).toLocaleDateString('de-AT', { day: 'numeric', month: 'short' });
 
 let toastTimer;
 function toast(msg, opts = {}) {
@@ -97,22 +116,27 @@ function toast(msg, opts = {}) {
 }
 const hideToast = () => $toast.classList.remove('show');
 
+const isNetErr = (e) => navigator.onLine === false || /Failed to fetch|NetworkError|Load failed|network|abort|timed? ?out|ERR_INTERNET/i.test(`${e?.name || ''} ${e?.message || e || ''}`);
+
 function errMsg(e) {
   const m = e?.message || String(e);
   if (e?.code === '23505' || /duplicate key/i.test(m)) return 'Der Name ist schon vergeben.';
   if (/Invalid login/i.test(m)) return 'E-Mail oder Passwort falsch.';
   if (/Email not confirmed/i.test(m)) return 'Bitte zuerst die E-Mail bestätigen.';
   if (/already registered/i.test(m)) return 'Diese E-Mail hat schon ein Konto – bitte anmelden.';
-  if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Keine Verbindung – nochmal probieren.';
+  if (/rate limit/i.test(m)) return 'Zu viele Versuche – bitte kurz warten.';
+  if (isNetErr(e)) return 'Keine Verbindung – nochmal probieren.';
   if (/row-level security/i.test(m)) return 'Keine Berechtigung.';
   return m;
 }
 function fail(e) { console.error(e); toast(errMsg(e), { kind: 'error' }); }
 
-function openModal(html, { onClose } = {}) {
+const overlayOpen = () => !!document.querySelector('.modal-backdrop, .wrapped');
+
+function openModal(html, { onClose, cls = '' } = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'modal-backdrop';
-  wrap.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  wrap.innerHTML = `<div class="modal ${cls}" role="dialog" aria-modal="true">${html}</div>`;
   $modalRoot.append(wrap);
   requestAnimationFrame(() => wrap.classList.add('open'));
   let closed = false;
@@ -128,6 +152,11 @@ function openModal(html, { onClose } = {}) {
 /* ============================================================
    Daten
    ============================================================ */
+function timeoutSignal(ms = NET_TIMEOUT_MS) {
+  if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+  const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal;
+}
+
 async function fetchAll(build, page = 1000) {
   const out = [];
   for (let from = 0; ; from += page) {
@@ -139,34 +168,177 @@ async function fetchAll(build, page = 1000) {
 }
 
 async function loadMe() {
-  const { data, error } = await sb.from('profiles').select('*').eq('id', state.session.user.id).maybeSingle();
-  if (error) throw error;
-  state.me = data;
-  if (data) await loadProfiles();
+  const uid = state.session.user.id;
+  try {
+    const { data, error } = await sb.from('profiles').select('*').eq('id', uid).maybeSingle();
+    if (error) throw error;
+    state.me = data;
+    lsSet('cache:me', data);
+    if (data) await loadProfiles();
+  } catch (e) {
+    // Offline: mit zwischengespeichertem Profil weitermachen
+    const cached = lsGet('cache:me');
+    if (isNetErr(e) && cached?.id === uid) { useCachedLists(); state.me = cached; return; }
+    throw e;
+  }
+}
+
+function useCachedLists() {
+  state.profiles = new Map((lsGet('cache:profiles') || []).map((p) => [p.id, p]));
+  state.pubs = new Map((lsGet('cache:pubs') || []).map((p) => [p.id, p]));
 }
 
 async function loadProfiles() {
-  const { data, error } = await sb.from('profiles').select('id, username, color, created_at').order('username');
-  if (error) throw error;
-  state.profiles = new Map(data.map((p) => [p.id, p]));
+  const [pr, pu] = await Promise.all([
+    sb.from('profiles').select('id, username, color, created_at').order('username'),
+    sb.from('pubs').select('id, name, created_by').order('name'),
+  ]);
+  if (pr.error) throw pr.error;
+  if (pu.error) throw pu.error;
+  state.profiles = new Map(pr.data.map((p) => [p.id, p]));
+  state.pubs = new Map(pu.data.map((p) => [p.id, p]));
+  lsSet('cache:profiles', pr.data);
+  lsSet('cache:pubs', pu.data);
 }
 
-const prof = (id) => state.profiles.get(id) || { id, username: 'Ehemalig', color: '#6b625a' };
+// Lädt Personen/Pubs nach, falls in den Daten jemand Neues auftaucht
+async function ensureKnown(rows) {
+  const unknown = rows.some((r) => (r.user_id && !state.profiles.has(r.user_id)) || (r.pub_id && !state.pubs.has(r.pub_id)));
+  if (unknown) { try { await loadProfiles(); } catch { /* egal */ } }
+}
+
+const prof = (id) => state.profiles.get(id) || { id, username: 'Neu', color: '#6b625a' };
+const pubName = (id) => (id ? state.pubs.get(id)?.name || 'Pub' : '');
 const avatar = (p, size = '') => `<span class="avatar ${size}" style="--c:${safeColor(p.color)}">${esc((p.username || '?').trim().charAt(0).toUpperCase())}</span>`;
 const photoUrl = (path) => sb.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
 
 async function addPint(fields = {}) {
-  const { data, error } = await sb.from('pints').insert({ user_id: state.me.id, ...fields }).select().single();
+  state.lastLocalWrite = Date.now();
+  const { data, error } = await sb.from('pints').insert({ user_id: state.me.id, client_id: uuid(), ...fields }).select().single();
   if (error) throw error;
   return data;
 }
 
 async function deletePint(p) {
+  if (p.pending) { removeFromQueue(p.client_id); return; }
+  state.lastLocalWrite = Date.now();
   const { error } = await sb.from('pints').delete().eq('id', p.id);
   if (error) throw error;
   if (p.photo_path) await sb.storage.from(BUCKET).remove([p.photo_path]);
 }
 
+/* ============================================================
+   Offline: Warteschlange für Guinness ohne Verbindung
+   ============================================================ */
+const allQueue = () => lsGet('queue', []);
+const myQueue = () => (state.me ? allQueue().filter((q) => q.user_id === state.me.id) : []);
+function enqueue(row) { lsSet('queue', [...allQueue(), row]); updateNetbar(); }
+function removeFromQueue(clientId) { lsSet('queue', allQueue().filter((q) => q.client_id !== clientId)); updateNetbar(); }
+
+// +1 / Nachtragen: online sofort, sonst merken und später senden
+async function trackPint(fields) {
+  const row = { client_id: uuid(), user_id: state.me.id, drunk_at: new Date().toISOString(), ...fields };
+  state.lastLocalWrite = Date.now();
+  if (navigator.onLine !== false && !state.offlineOnly) {
+    try {
+      const { data, error } = await sb.from('pints').insert(row).select().abortSignal(timeoutSignal()).single();
+      if (error) throw error;
+      return { pint: data, queued: false };
+    } catch (e) {
+      if (!isNetErr(e)) throw e;
+    }
+  }
+  enqueue(row);
+  return { pint: { ...row, pending: true }, queued: true };
+}
+
+let flushing = false;
+async function flushQueue() {
+  if (flushing || !state.me || state.offlineOnly || navigator.onLine === false) return;
+  const items = myQueue();
+  if (!items.length) return updateNetbar();
+  flushing = true;
+  let sent = 0;
+  try {
+    for (const item of items) {
+      const { error } = await sb.from('pints')
+        .upsert(item, { onConflict: 'client_id', ignoreDuplicates: true })
+        .abortSignal(timeoutSignal(15000));
+      if (error) {
+        if (isNetErr(error)) break;
+        console.error('Offline-Eintrag verworfen', error, item);
+        toast(`Ein Offline-Guinness konnte nicht gespeichert werden: ${errMsg(error)}`, { kind: 'error' });
+      } else sent++;
+      removeFromQueue(item.client_id);
+    }
+  } catch (e) {
+    if (!isNetErr(e)) console.error(e);
+  } finally {
+    flushing = false;
+    updateNetbar();
+  }
+  if (sent) {
+    toast(sent === 1 ? 'Offline-Guinness synchronisiert ✓' : `${sent} Offline-Guinness synchronisiert ✓`);
+    rerender();
+  }
+}
+
+function updateNetbar() {
+  if (!$netbar) return;
+  const offline = navigator.onLine === false || state.offlineOnly;
+  const n = myQueue().length;
+  if (!state.me || (!offline && !n)) { $netbar.hidden = true; document.body.classList.remove('has-netbar'); return; }
+  $netbar.hidden = false;
+  document.body.classList.add('has-netbar');
+  $netbar.innerHTML = `${ICON.cloud}<span>${offline ? 'Offline' : 'Synchronisiere …'}${n ? ` · ${n} Guinness ${n === 1 ? 'wartet' : 'warten'}` : ''}</span>`;
+}
+
+/* ============================================================
+   Live-Updates (Supabase Realtime)
+   ============================================================ */
+function startLive() {
+  stopLive();
+  if (!sb || !state.me || state.offlineOnly) return;
+  state.live = sb.channel('slainte-live')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'pints' }, (p) => onPintChange(p))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'cheers' }, (p) => state.feedHook?.('cheer', p))
+    .subscribe();
+}
+function stopLive() {
+  if (state.live) { sb.removeChannel(state.live); state.live = null; }
+}
+
+let liveTimer;
+function scheduleLiveRefresh() {
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => {
+    if (overlayOpen() || document.visibilityState !== 'visible') return scheduleLiveRefresh();
+    const r = currentRoute();
+    if (r === 'track' || r === 'stats') rerender();
+  }, 900);
+}
+
+async function onPintChange({ eventType, new: row, old }) {
+  const rec = row && Object.keys(row).length ? row : old || {};
+  const fromMe = rec.user_id === state.me?.id;
+  if (fromMe && Date.now() - state.lastLocalWrite < 4000) return; // eigene Aktion auf diesem Gerät
+
+  if (eventType === 'INSERT' && !fromMe) {
+    await ensureKnown([rec]);
+    const fresh = Date.now() - new Date(rec.drunk_at).getTime() < 30 * 60e3;
+    if (fresh) {
+      const who = prof(rec.user_id).username;
+      const where = rec.pub_id ? ` · ${pubName(rec.pub_id)}` : '';
+      toast(rec.photo_path ? `${who} hat ein Foto gepostet 📸` : `${who} hat gerade ein Guinness 🍺${where}`);
+    }
+  }
+  state.feedHook?.('pint', { eventType, rec });
+  scheduleLiveRefresh();
+}
+
+/* ============================================================
+   Fotos
+   ============================================================ */
 async function compressImage(file, maxSide = 1600, quality = 0.82) {
   const url = URL.createObjectURL(file);
   try {
@@ -195,6 +367,7 @@ async function uploadPhoto(blob) {
 }
 
 function pickPhoto(cb) {
+  if (navigator.onLine === false || state.offlineOnly) return toast('Fotos brauchen eine Verbindung – das +1 geht auch offline.', { kind: 'error' });
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = 'image/*';
@@ -205,6 +378,7 @@ function pickPhoto(cb) {
 function openComposer(file, { pint } = {}) {
   const preview = URL.createObjectURL(file);
   const attach = !!pint;
+  const pubId = currentPub();
   const m = openModal(`
     <h2>${attach ? 'Foto zum Guinness' : 'Foto posten'}</h2>
     <img class="composer-img" src="${preview}" alt="Vorschau">
@@ -214,7 +388,7 @@ function openComposer(file, { pint } = {}) {
         <label>Wann? <input type="datetime-local" name="when" value="${toLocalInput(new Date())}" max="${toLocalInput(new Date())}"></label>
         <label>Preis (€) <input name="price" inputmode="decimal" value="${priceInput(myPrice())}"></label>
       </div>`}
-      <p class="muted small">${attach ? 'Wird an dein letztes Guinness gehängt – zählt nicht doppelt.' : 'Zählt automatisch als +1 Guinness.'}</p>
+      <p class="muted small">${attach ? 'Wird an dein letztes Guinness gehängt – zählt nicht doppelt.' : `Zählt automatisch als +1 Guinness${pubId ? ` · ${esc(pubName(pubId))}` : ''}.`}</p>
       <div class="row">
         <button class="btn ghost" data-close>Abbrechen</button>
         <button class="btn primary" id="post">Posten</button>
@@ -228,18 +402,23 @@ function openComposer(file, { pint } = {}) {
     let path;
     try {
       const caption = m.el.querySelector('[name=caption]').value.trim() || null;
+      let price;
+      if (!attach) {
+        price = parsePrice(m.el.querySelector('[name=price]').value);
+        if (price === null) throw new Error('Preis prüfen (z. B. 5,90)');
+      }
       const blob = await compressImage(file);
       path = await uploadPhoto(blob);
+      state.lastLocalWrite = Date.now();
       if (attach) {
         const { error } = await sb.from('pints').update({ photo_path: path, caption }).eq('id', pint.id);
         if (error) throw error;
       } else {
-        const price = parsePrice(m.el.querySelector('[name=price]').value);
-        if (price === null) throw new Error('Preis prüfen (z. B. 5,90)');
         const whenVal = m.el.querySelector('[name=when]').value;
         let when = whenVal ? new Date(whenVal) : new Date();
         if (when > new Date()) when = new Date();
-        await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price });
+        const recent = Date.now() - when.getTime() < 8 * 3600e3;
+        await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price, pub_id: recent ? pubId : null });
       }
       m.close();
       toast(attach ? 'Foto hinzugefügt 📸' : 'Gepostet – +1 Guinness 🍺');
@@ -254,6 +433,9 @@ function openComposer(file, { pint } = {}) {
   };
 }
 
+/* ============================================================
+   Preis & Pub auswählen
+   ============================================================ */
 function openPriceEditor({ title, note = '', value, onSave }) {
   const presets = [...new Set([DEFAULT_PRICE, 5.5, 6.5, 7].map((n) => Math.round(n * 100) / 100))].sort((a, b) => a - b);
   const m = openModal(`
@@ -279,6 +461,97 @@ function openPriceEditor({ title, note = '', value, onSave }) {
   };
 }
 
+// Aktueller Pub gilt für den laufenden Abend
+function currentPub() {
+  const c = lsGet('pub');
+  return c && c.night === dayKey(new Date()) && state.pubs.has(c.id) ? c.id : null;
+}
+function setCurrentPub(id) {
+  lsSet('pub', id ? { id, night: dayKey(new Date()) } : null);
+  if (id) lsSet('pub-recent', [id, ...(lsGet('pub-recent', []) || []).filter((x) => x !== id)].slice(0, 12));
+}
+
+async function createPub(name) {
+  const clean = name.trim().replace(/\s+/g, ' ');
+  const existing = [...state.pubs.values()].find((p) => p.name.toLowerCase() === clean.toLowerCase());
+  if (existing) return existing;
+  const { data, error } = await sb.from('pubs').insert({ name: clean, created_by: state.me.id }).select().single();
+  if (error) {
+    if (error.code === '23505') { await loadProfiles(); const p = [...state.pubs.values()].find((x) => x.name.toLowerCase() === clean.toLowerCase()); if (p) return p; }
+    throw error;
+  }
+  state.pubs.set(data.id, data);
+  lsSet('cache:pubs', [...state.pubs.values()]);
+  return data;
+}
+
+function openPubPicker({ title = 'Wo bist du?', selectedId = null, onSelect }) {
+  const recent = lsGet('pub-recent', []) || [];
+  const offline = navigator.onLine === false || state.offlineOnly;
+  const m = openModal(`
+    <h2>${esc(title)}</h2>
+    <div class="stack">
+      <input name="q" placeholder="Pub suchen oder neu anlegen" autocomplete="off" autocapitalize="words">
+      <ul class="pub-list" id="pub-list"></ul>
+      <button type="button" class="btn ghost" data-close>Abbrechen</button>
+    </div>`);
+  const $q = m.el.querySelector('[name=q]');
+  const $list = m.el.querySelector('#pub-list');
+
+  const render = () => {
+    const q = $q.value.trim().toLowerCase();
+    const all = [...state.pubs.values()]
+      .filter((p) => !q || p.name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const ra = recent.indexOf(a.id), rb = recent.indexOf(b.id);
+        if (ra !== rb) return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb);
+        return a.name.localeCompare(b.name, 'de');
+      });
+    const exact = all.some((p) => p.name.toLowerCase() === q);
+    $list.innerHTML = `
+      ${q && !exact ? `<li><button class="pub-opt add" data-new>${offline ? 'Neue Pubs brauchen Verbindung' : `+ „${esc($q.value.trim())}“ anlegen`}</button></li>` : ''}
+      ${all.map((p) => `<li><button class="pub-opt ${p.id === selectedId ? 'on' : ''}" data-id="${p.id}">${ICON.pin}<span>${esc(p.name)}</span></button></li>`).join('')}
+      ${!q ? `<li><button class="pub-opt none ${!selectedId ? 'on' : ''}" data-none>Kein Pub</button></li>` : ''}
+      ${!all.length && !q ? '<li class="muted small">Noch keine Pubs – tipp oben den Namen ein.</li>' : ''}`;
+  };
+  render();
+  $q.addEventListener('input', render);
+  setTimeout(() => $q.focus(), 250);
+
+  $list.addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    try {
+      if (b.hasAttribute('data-none')) { await onSelect(null); return m.close(); }
+      if (b.hasAttribute('data-new')) {
+        if (offline) return;
+        if ($q.value.trim().length < 2) return toast('Name zu kurz', { kind: 'error' });
+        b.disabled = true;
+        const p = await createPub($q.value);
+        await onSelect(p.id);
+        return m.close();
+      }
+      await onSelect(Number(b.dataset.id));
+      m.close();
+    } catch (err) { b.disabled = false; fail(err); }
+  });
+}
+
+// Pub für den Abend wählen und den zuletzt dort bezahlten Preis übernehmen
+async function chooseCurrentPub(id) {
+  setCurrentPub(id);
+  if (!id) { toast('Kein Pub ausgewählt'); return rerender(); }
+  let msg = `📍 ${pubName(id)}`;
+  try {
+    const { data } = await sb.from('pints').select('price').eq('pub_id', id)
+      .order('drunk_at', { ascending: false }).limit(1).abortSignal(timeoutSignal(4000));
+    const last = parsePrice(data?.[0]?.price);
+    if (last !== null && last !== myPrice()) { setMyPrice(last); msg += ` · Preis ${fmtEur(last)} übernommen`; }
+  } catch { /* offline: Preis bleibt */ }
+  toast(msg);
+  rerender();
+}
+
 /* ============================================================
    Router
    ============================================================ */
@@ -298,6 +571,8 @@ function showChrome(on) {
 async function route({ quiet = false } = {}) {
   const token = ++routeToken;
   const alive = () => token === routeToken;
+  state.feedHook = null;
+  updateNetbar();
   if (!configured) { showChrome(false); return viewSetup(); }
   if (!state.session) { showChrome(false); return viewAuth(); }
   if (!state.me) { showChrome(false); return viewJoin(); }
@@ -314,7 +589,11 @@ async function route({ quiet = false } = {}) {
   } catch (e) {
     if (!alive()) return;
     console.error(e);
-    $view.innerHTML = `<div class="card error-card"><h3>Da ist was schiefgelaufen</h3><p class="muted">${esc(errMsg(e))}</p><button class="btn" id="retry">Nochmal</button></div>`;
+    const net = isNetErr(e);
+    $view.innerHTML = `<div class="card error-card">
+      <h3>${net ? 'Gerade offline' : 'Da ist was schiefgelaufen'}</h3>
+      <p class="muted">${net ? 'Diese Ansicht braucht eine Verbindung. Guinness eintragen geht unter „Zapfen“ auch offline.' : esc(errMsg(e))}</p>
+      <button class="btn" id="retry">Nochmal</button></div>`;
     document.getElementById('retry').onclick = () => route();
   }
 }
@@ -442,7 +721,9 @@ function viewJoin() {
       });
       if (error) throw error;
       state.me = data;
+      lsSet('cache:me', data);
       await loadProfiles();
+      startLive();
       location.hash = '#/track';
       route();
       toast(`Willkommen, ${data.username}! 🍺`);
@@ -460,11 +741,9 @@ function viewJoin() {
    ============================================================ */
 const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-function installDismissed() { try { return localStorage.getItem('install-dismissed') === '1'; } catch { return false; } }
-function dismissInstall() { try { localStorage.setItem('install-dismissed', '1'); } catch { /* egal */ } }
 
 function installCard() {
-  if (isStandalone() || installDismissed()) return '';
+  if (isStandalone() || lsGet('install-dismissed')) return '';
   let body;
   if (state.installPrompt) {
     body = `<p class="muted small">Leg dir Sláinte als App auf den Startbildschirm.</p><button class="btn primary sm" id="install-btn">Installieren</button>`;
@@ -478,33 +757,86 @@ function installCard() {
     <h3>Als App aufs Handy</h3>${body}</section>`;
 }
 
+// Für welches Jahr gibt es gerade einen Rückblick? (Mitte Dezember bis Ende Jänner)
+function wrappedYear(now = new Date()) {
+  if (now.getMonth() === 11 && now.getDate() >= 15) return now.getFullYear();
+  if (now.getMonth() === 0) return now.getFullYear() - 1;
+  return null;
+}
+
+async function loadTrackData(now) {
+  const me = state.me;
+  const year = now.getFullYear();
+  const [yr, wk, tonight, recent] = await Promise.all([
+    fetchAll(() => sb.from('pints').select('price').eq('user_id', me.id).gte('drunk_at', new Date(year, 0, 1).toISOString()).order('id')),
+    sb.from('pints').select('id', { count: 'exact', head: true }).eq('user_id', me.id).gte('drunk_at', weekStart(now).toISOString()),
+    sb.from('pints').select('user_id, price, pub_id, drunk_at').gte('drunk_at', nightStart(now).toISOString()),
+    sb.from('pints').select('id, client_id, drunk_at, created_at, photo_path, caption, price, pub_id').eq('user_id', me.id)
+      .order('drunk_at', { ascending: false }).order('id', { ascending: false }).limit(6),
+  ]);
+  for (const r of [wk, tonight, recent]) if (r.error) throw r.error;
+  const data = {
+    year, night: nightStart(now).toISOString(), week: weekStart(now).toISOString(),
+    yearCount: yr.length, yearSpent: sumPrice(yr), weekCount: wk.count ?? 0,
+    tonight: tonight.data, recent: recent.data,
+  };
+  lsSet('cache:track', data);
+  return data;
+}
+
 async function viewTrack(alive) {
   const me = state.me;
   const now = new Date();
   const year = now.getFullYear();
-  const [yr, wk, tonight, recent] = await Promise.all([
-    fetchAll(() => sb.from('pints').select('price').eq('user_id', me.id).gte('drunk_at', new Date(year, 0, 1).toISOString()).order('id'))
-      .then((data) => ({ data, error: null }), (error) => ({ error })),
-    sb.from('pints').select('id', { count: 'exact', head: true }).eq('user_id', me.id).gte('drunk_at', weekStart(now).toISOString()),
-    sb.from('pints').select('user_id, price').gte('drunk_at', nightStart(now).toISOString()),
-    sb.from('pints').select('id, drunk_at, created_at, photo_path, caption, price').eq('user_id', me.id)
-      .order('drunk_at', { ascending: false }).order('id', { ascending: false }).limit(6),
-  ]);
-  for (const r of [yr, wk, tonight, recent]) if (r.error) throw r.error;
+  let d, offline = false;
+  try {
+    if (state.offlineOnly) throw new Error('offline');
+    d = await loadTrackData(now);
+    await ensureKnown(d.tonight);
+  } catch (e) {
+    if (!isNetErr(e) && !state.offlineOnly) throw e;
+    // Offline: letzten Stand nehmen, soweit er noch zum Abend/zur Woche/zum Jahr passt
+    offline = true;
+    const c = lsGet('cache:track') || {};
+    const night = nightStart(now).toISOString(), week = weekStart(now).toISOString();
+    d = {
+      year,
+      yearCount: c.year === year ? c.yearCount || 0 : 0,
+      yearSpent: c.year === year ? c.yearSpent || 0 : 0,
+      weekCount: c.week === week ? c.weekCount || 0 : 0,
+      tonight: c.night === night ? c.tonight || [] : [],
+      recent: c.recent || [],
+    };
+  }
   if (!alive()) return;
 
+  // noch nicht gesendete Guinness mit einrechnen
+  const syncedIds = new Set(d.recent.map((r) => r.client_id).filter(Boolean));
+  const pending = myQueue().filter((q) => !syncedIds.has(q.client_id)).map((q) => ({ ...q, pending: true }));
+  const nStart = nightStart(now), wStart = weekStart(now), yStart = new Date(year, 0, 1);
+  const tonight = [...d.tonight, ...pending.filter((q) => new Date(q.drunk_at) >= nStart)];
+  const weekCount = d.weekCount + pending.filter((q) => new Date(q.drunk_at) >= wStart).length;
+  const pendYear = pending.filter((q) => new Date(q.drunk_at) >= yStart);
+  const yearCount = d.yearCount + pendYear.length;
+  const yearSpent = d.yearSpent + sumPrice(pendYear);
+  const recent = [...pending, ...d.recent].sort((a, b) => new Date(b.drunk_at) - new Date(a.drunk_at)).slice(0, 6);
+
   const round = new Map();
-  for (const r of tonight.data) round.set(r.user_id, (round.get(r.user_id) || 0) + 1);
+  const lastPub = new Map();
+  for (const r of [...tonight].sort((a, b) => new Date(a.drunk_at) - new Date(b.drunk_at))) {
+    round.set(r.user_id, (round.get(r.user_id) || 0) + 1);
+    if (r.pub_id) lastPub.set(r.user_id, r.pub_id);
+  }
   const mine = round.get(me.id) || 0;
-  const mineSpent = sumPrice(tonight.data.filter((r) => r.user_id === me.id));
-  const yearCount = yr.data.length;
-  const yearSpent = sumPrice(yr.data);
+  const mineSpent = sumPrice(tonight.filter((r) => r.user_id === me.id));
   const price = myPrice();
+  const pubId = currentPub();
   const roundList = [...round.entries()].sort((a, b) => b[1] - a[1]);
-  const last = recent.data[0];
-  const canAttach = last && !last.photo_path && Date.now() - new Date(last.created_at).getTime() < ATTACH_WINDOW_MIN * 60e3;
+  const last = recent.find((r) => !r.pending);
+  const canAttach = !offline && last && last === recent[0] && !last.photo_path && Date.now() - new Date(last.created_at).getTime() < ATTACH_WINDOW_MIN * 60e3;
   const hour = now.getHours();
   const greet = hour < 5 ? 'Noch wach' : hour < 11 ? 'Guten Morgen' : hour < 17 ? 'Servus' : 'Guten Abend';
+  const wy = wrappedYear(now);
 
   $view.innerHTML = `
     <section class="track">
@@ -513,7 +845,7 @@ async function viewTrack(alive) {
 
       <div class="tally">
         <div><b>${mine}</b><span>Heute</span></div>
-        <div><b>${wk.count ?? 0}</b><span>Woche</span></div>
+        <div><b>${weekCount}</b><span>Woche</span></div>
         <div><b>${yearCount}</b><span>${year}</span></div>
       </div>
       <p class="spent"><span>Heute <b>${fmtEur(mineSpent)}</b></span><span>${year} <b>${fmtEurShort(yearSpent)}</b></span></p>
@@ -522,8 +854,11 @@ async function viewTrack(alive) {
         ${pintSvg()}
         <span class="pour-label">+1 Guinness</span>
       </button>
-      <button class="price-chip" id="price">${fmtEur(price)} pro Guinness <span aria-hidden="true">✎</span></button>
-      <p class="hint">Ein Abend zählt bis ${ROLLOVER_H} Uhr früh.</p>
+      <div class="chips">
+        <button class="chip ${pubId ? 'on' : ''}" id="pub">${ICON.pin}<span>${pubId ? esc(pubName(pubId)) : 'Pub wählen'}</span></button>
+        <button class="chip" id="price"><span>${fmtEur(price)}</span><i aria-hidden="true">✎</i></button>
+      </div>
+      <p class="hint">${offline ? 'Offline – Guinness werden gemerkt und später gesendet.' : `Ein Abend zählt bis ${ROLLOVER_H} Uhr früh.`}</p>
 
       ${canAttach ? `
         <button class="card attach" id="attach">
@@ -531,22 +866,32 @@ async function viewTrack(alive) {
           <span><b>Foto zum letzten Guinness</b><small>zählt nicht doppelt</small></span>
         </button>` : ''}
 
+      ${wy && !offline ? `
+        <button class="card wrapped-teaser" id="wrapped">
+          <span class="attach-icon">${ICON.spark}</span>
+          <span><b>Dein Jahresrückblick ${wy}</b><small>Dein Guinness-Jahr in Zahlen</small></span>
+        </button>` : ''}
+
       ${installCard()}
 
       <section class="card">
-        <h3>Heute in der Runde <span class="muted">${tonight.data.length || ''}</span></h3>
+        <h3>Heute in der Runde <span class="muted">${tonight.length || ''}</span></h3>
         ${roundList.length ? `<ul class="people">${roundList.map(([uid, c]) => {
           const p = prof(uid);
-          return `<li class="${uid === me.id ? 'me' : ''}">${avatar(p)}<span class="name">${esc(p.username)}</span>
+          const where = lastPub.get(uid);
+          return `<li class="${uid === me.id ? 'me' : ''}">${avatar(p)}
+            <span class="name">${esc(p.username)}${where ? `<small>${ICON.pin}${esc(pubName(where))}</small>` : ''}</span>
             <span class="minis">${pintSvg().repeat(Math.min(c, 8))}${c > 8 ? '<em>+</em>' : ''}</span><b>${c}</b></li>`;
         }).join('')}</ul>` : '<p class="muted">Noch keiner. Mach den Anfang.</p>'}
       </section>
 
       <section class="card">
         <h3>Deine letzten</h3>
-        ${recent.data.length ? `<ul class="list">${recent.data.map((p) => `
-          <li><span>${fmtDateTime(p.drunk_at)}</span>${p.photo_path ? '<span class="tag">Foto</span>' : ''}<span class="price">${fmtEur(p.price)}</span>
-            <button class="icon-btn" data-del="${p.id}" aria-label="Löschen">${ICON.trash}</button></li>`).join('')}</ul>`
+        ${recent.length ? `<ul class="list">${recent.map((p, i) => `
+          <li><span class="li-main"><span>${fmtDateTime(p.drunk_at)}</span>${p.pub_id ? `<small class="muted">${esc(pubName(p.pub_id))}</small>` : ''}</span>
+            ${p.pending ? '<span class="tag wait">wartet</span>' : p.photo_path ? '<span class="tag">Foto</span>' : ''}
+            <span class="price">${fmtEur(p.price)}</span>
+            <button class="icon-btn" data-del="${i}" aria-label="Löschen">${ICON.trash}</button></li>`).join('')}</ul>`
           : '<p class="muted">Noch nichts eingetragen.</p>'}
         <details class="backfill">
           <summary>Guinness nachtragen</summary>
@@ -564,9 +909,9 @@ async function viewTrack(alive) {
     navigator.vibrate?.(30);
     pour.classList.remove('pop'); void pour.offsetWidth; pour.classList.add('pop');
     try {
-      const p = await addPint({ price });
-      toast(`Sláinte! Nr. ${mine + 1} heute · ${fmtEur(price)} 🍺`, {
-        action: { label: 'Rückgängig', fn: async () => { try { await deletePint(p); toast('Rückgängig gemacht'); rerender(); } catch (e) { fail(e); } } },
+      const { pint, queued } = await trackPint({ price, pub_id: pubId });
+      toast(queued ? `Offline gemerkt · Nr. ${mine + 1} heute 🍺` : `Sláinte! Nr. ${mine + 1} heute · ${fmtEur(price)} 🍺`, {
+        action: { label: 'Rückgängig', fn: async () => { try { await deletePint(pint); toast('Rückgängig gemacht'); rerender(); } catch (e) { fail(e); } } },
       });
       await rerender();
     } catch (e) {
@@ -576,8 +921,9 @@ async function viewTrack(alive) {
   };
 
   document.getElementById('attach')?.addEventListener('click', () => pickPhoto((f) => openComposer(f, { pint: last })));
+  document.getElementById('wrapped')?.addEventListener('click', () => openWrapped(wy));
 
-  document.getElementById('install-x')?.addEventListener('click', () => { dismissInstall(); document.getElementById('install').remove(); });
+  document.getElementById('install-x')?.addEventListener('click', () => { lsSet('install-dismissed', true); document.getElementById('install').remove(); });
   document.getElementById('install-btn')?.addEventListener('click', async () => {
     const prompt = state.installPrompt;
     if (!prompt) return;
@@ -589,7 +935,7 @@ async function viewTrack(alive) {
 
   $view.querySelectorAll('[data-del]').forEach((btn) => {
     btn.onclick = async () => {
-      const p = recent.data.find((x) => String(x.id) === btn.dataset.del);
+      const p = recent[Number(btn.dataset.del)];
       if (!p || !confirm(`Guinness vom ${fmtDateTime(p.drunk_at)} löschen?${p.photo_path ? ' Das Foto wird mitgelöscht.' : ''}`)) return;
       try { await deletePint(p); toast('Gelöscht'); rerender(); } catch (e) { fail(e); }
     };
@@ -599,7 +945,11 @@ async function viewTrack(alive) {
     e.preventDefault();
     const when = new Date(e.target.when.value);
     if (isNaN(when) || when > new Date()) return toast('Zeitpunkt prüfen', { kind: 'error' });
-    try { await addPint({ drunk_at: when.toISOString(), price }); toast(`Nachgetragen: ${fmtDateTime(when)} · ${fmtEur(price)}`); rerender(); } catch (err) { fail(err); }
+    try {
+      const { queued } = await trackPint({ drunk_at: when.toISOString(), price });
+      toast(`${queued ? 'Offline gemerkt' : 'Nachgetragen'}: ${fmtDateTime(when)} · ${fmtEur(price)}`);
+      rerender();
+    } catch (err) { fail(err); }
   };
 
   document.getElementById('price').onclick = () => openPriceEditor({
@@ -607,6 +957,12 @@ async function viewTrack(alive) {
     note: 'Gilt ab jetzt für deine neuen Guinness (auf diesem Gerät). Einzelne Einträge änderst du unter „Ich“.',
     value: price,
     onSave: (v) => { setMyPrice(v); toast(`Neuer Preis: ${fmtEur(v)}`); rerender(); },
+  });
+
+  document.getElementById('pub').onclick = () => openPubPicker({
+    title: 'Wo bist du heute?',
+    selectedId: pubId,
+    onSelect: (id) => chooseCurrentPub(id),
   });
 }
 
@@ -620,7 +976,7 @@ function postHtml(p) {
     <article class="post" data-id="${p.id}">
       <header>
         ${avatar(u)}
-        <div class="who"><b>${esc(u.username)}</b><time datetime="${esc(p.drunk_at)}" title="${esc(fmtDateTime(p.drunk_at))}">${esc(ago(p.drunk_at))}</time></div>
+        <div class="who"><b>${esc(u.username)}</b><span class="meta"><time datetime="${esc(p.drunk_at)}" title="${esc(fmtDateTime(p.drunk_at))}">${esc(ago(p.drunk_at))}</time>${p.pub_id ? ` · ${ICON.pin}${esc(pubName(p.pub_id))}` : ''}</span></div>
         ${mine ? `<button class="icon-btn" data-act="del" aria-label="Beitrag löschen">${ICON.trash}</button>` : ''}
       </header>
       <div class="photo" data-act="photo">
@@ -648,18 +1004,20 @@ async function viewFeed(alive) {
         <span class="attach-icon">${ICON.camera}</span>
         <span><b>Foto posten</b><small>zählt automatisch als +1 Guinness</small></span>
       </button>
+      <button class="new-posts" id="new-posts" hidden>Neue Fotos – antippen</button>
       <div id="posts"></div>
       <button class="btn ghost" id="more" hidden>Mehr laden</button>
     </section>`;
 
   const $posts = document.getElementById('posts');
   const $more = document.getElementById('more');
+  const $newPosts = document.getElementById('new-posts');
   const byId = new Map();
   let offset = 0;
 
   async function load() {
     $more.disabled = true;
-    const { data, error } = await sb.from('pints').select('id, user_id, drunk_at, photo_path, caption')
+    const { data, error } = await sb.from('pints').select('id, user_id, drunk_at, photo_path, caption, pub_id')
       .not('photo_path', 'is', null)
       .order('drunk_at', { ascending: false }).order('id', { ascending: false })
       .range(offset, offset + FEED_PAGE - 1);
@@ -670,6 +1028,7 @@ async function viewFeed(alive) {
       if (r.error) throw r.error;
       cheers = r.data;
     }
+    await ensureKnown([...data, ...cheers]);
     if (!alive()) return;
     if (!offset && !data.length) {
       $posts.innerHTML = `<div class="empty">${pintSvg('big')}<p>Noch keine Fotos.<br>Das erste Guinness-Foto gehört dir.</p></div>`;
@@ -685,8 +1044,32 @@ async function viewFeed(alive) {
   }
 
   await load();
+  if (!alive()) return;
   $more.onclick = () => load().catch(fail);
   document.getElementById('upload').onclick = () => pickPhoto((f) => openComposer(f));
+  $newPosts.onclick = () => route();
+
+  const paintCheers = (p) => {
+    const art = $posts.querySelector(`.post[data-id="${p.id}"]`);
+    if (art) art.querySelector('.cheer').outerHTML = cheerBtn(p);
+  };
+
+  // Live: neue Fotos ankündigen, Sláinte-Zähler aktualisieren
+  state.feedHook = (kind, payload) => {
+    if (kind === 'pint') {
+      const { eventType, rec } = payload;
+      if ((eventType === 'INSERT' || eventType === 'UPDATE') && rec.photo_path && !byId.has(rec.id) && rec.user_id !== state.me.id) $newPosts.hidden = false;
+      if (eventType === 'DELETE' && byId.has(rec.id)) { $posts.querySelector(`.post[data-id="${rec.id}"]`)?.remove(); byId.delete(rec.id); }
+      return;
+    }
+    const { eventType, new: n, old: o } = payload;
+    const c = n && n.pint_id ? n : o;
+    const p = c && byId.get(c.pint_id);
+    if (!p || c.user_id === state.me.id) return;
+    if (eventType === 'INSERT' && !p.cheers.includes(c.user_id)) p.cheers.push(c.user_id);
+    if (eventType === 'DELETE') p.cheers = p.cheers.filter((id) => id !== c.user_id);
+    paintCheers(p);
+  };
 
   async function toggleCheer(p, el, force) {
     const on = p.cheers.includes(state.me.id);
@@ -741,10 +1124,11 @@ async function viewFeed(alive) {
 }
 
 /* ============================================================
-   Ansicht: Statistik
+   Statistik (auch Basis für den Jahresrückblick)
    ============================================================ */
 function computeStats(rows) {
   const users = new Map();
+  const pubs = new Map();
   const months = Array(12).fill(0);
   const monthsMe = Array(12).fill(0);
   const weekdays = Array(7).fill(0);
@@ -753,12 +1137,14 @@ function computeStats(rows) {
   let photos = 0;
   let spent = 0;
   let priciest = null;
+  let untagged = 0;
 
   for (const r of rows) {
     const d = new Date(r.drunk_at);
     let u = users.get(r.user_id);
-    if (!u) users.set(r.user_id, (u = { id: r.user_id, count: 0, photos: 0, spent: 0, days: new Map() }));
+    if (!u) users.set(r.user_id, (u = { id: r.user_id, count: 0, photos: 0, spent: 0, days: new Map(), months: Array(12).fill(0), weekdays: Array(7).fill(0), pubs: new Map(), rows: [] }));
     u.count++;
+    u.rows.push(r);
     const pr = Number(r.price) || 0;
     u.spent += pr;
     spent += pr;
@@ -768,13 +1154,24 @@ function computeStats(rows) {
     u.days.set(k, (u.days.get(k) || 0) + 1);
     nights.add(k);
     months[d.getMonth()]++;
+    u.months[d.getMonth()]++;
     if (r.user_id === state.me.id) monthsMe[d.getMonth()]++;
-    weekdays[(shifted(d).getDay() + 6) % 7]++;
+    const wd = (shifted(d).getDay() + 6) % 7;
+    weekdays[wd]++;
+    u.weekdays[wd]++;
+    if (r.pub_id) {
+      let p = pubs.get(r.pub_id);
+      if (!p) pubs.set(r.pub_id, (p = { id: r.pub_id, count: 0, spent: 0, users: new Map() }));
+      p.count++;
+      p.spent += pr;
+      p.users.set(r.user_id, (p.users.get(r.user_id) || 0) + 1);
+      u.pubs.set(r.pub_id, (u.pubs.get(r.pub_id) || 0) + 1);
+    } else untagged++;
     if (!first || d < new Date(first.drunk_at)) first = r;
   }
 
   const ids = new Set([...state.profiles.keys(), ...users.keys()]);
-  const ranking = [...ids].map((id) => users.get(id) || { id, count: 0, photos: 0, spent: 0, days: new Map() })
+  const ranking = [...ids].map((id) => users.get(id) || { id, count: 0, photos: 0, spent: 0, days: new Map(), pubs: new Map(), rows: [] })
     .sort((a, b) => b.count - a.count || prof(a.id).username.localeCompare(prof(b.id).username, 'de'));
 
   let record = null;
@@ -786,29 +1183,45 @@ function computeStats(rows) {
   const active = [...users.values()];
   const photoKing = active.filter((u) => u.photos).sort((a, b) => b.photos - a.photos)[0];
   const bigSpender = [...active].sort((a, b) => b.spent - a.spent)[0];
-  const regular = active.sort((a, b) => b.days.size - a.days.size)[0];
+  const regular = [...active].sort((a, b) => b.days.size - a.days.size)[0];
+  const pubList = [...pubs.values()].sort((a, b) => b.count - a.count);
+  const pricyPub = pubList.filter((p) => p.count >= 3).sort((a, b) => b.spent / b.count - a.spent / a.count)[0];
   const maxMonth = Math.max(...months);
   const maxWd = Math.max(...weekdays);
 
   return {
     total: rows.length, photos, nights: nights.size, spent, priciest, bigSpender, users, ranking, months, monthsMe, weekdays, record, first,
-    photoKing, regular,
+    photoKing, regular, pubList, pricyPub, untagged,
     topMonth: maxMonth ? months.indexOf(maxMonth) : -1,
     topWeekday: maxWd ? weekdays.indexOf(maxWd) : -1,
   };
+}
+
+function rankOf(ranking, id) {
+  let lastCount = null, lastRank = 0, mine = null;
+  ranking.forEach((u, i) => {
+    if (u.count !== lastCount) { lastRank = i + 1; lastCount = u.count; }
+    if (u.id === id) mine = lastRank;
+  });
+  return mine;
+}
+
+async function fetchYearRows(y) {
+  return fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, photo_path, price, pub_id')
+    .gte('drunk_at', new Date(y, 0, 1).toISOString())
+    .lt('drunk_at', new Date(y + 1, 0, 1).toISOString())
+    .order('id'));
 }
 
 async function viewStats(alive) {
   const y = state.statsYear;
   const nowY = new Date().getFullYear();
   const [rows, firstRes] = await Promise.all([
-    fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, photo_path, price')
-      .gte('drunk_at', new Date(y, 0, 1).toISOString())
-      .lt('drunk_at', new Date(y + 1, 0, 1).toISOString())
-      .order('id')),
+    fetchYearRows(y),
     sb.from('pints').select('drunk_at').order('drunk_at', { ascending: true }).limit(1),
   ]);
   if (firstRes.error) throw firstRes.error;
+  await ensureKnown(rows);
   if (!alive()) return;
 
   const minYear = firstRes.data[0] ? Math.min(new Date(firstRes.data[0].drunk_at).getFullYear(), nowY) : nowY;
@@ -817,6 +1230,7 @@ async function viewStats(alive) {
   const maxM = Math.max(1, ...s.months);
   const maxW = Math.max(1, ...s.weekdays);
   const meCount = s.users.get(state.me.id)?.count || 0;
+  const topPub = s.pubList[0]?.count || 0;
 
   // Rang mit Gleichstand
   let lastCount = null, lastRank = 0;
@@ -844,6 +1258,11 @@ async function viewStats(alive) {
         <button class="icon-btn" data-y="1" ${y >= nowY ? 'disabled' : ''} aria-label="Nächstes Jahr">›</button>
       </div>
 
+      ${meCount ? `<button class="card wrapped-teaser" id="wrapped">
+        <span class="attach-icon">${ICON.spark}</span>
+        <span><b>Dein Jahresrückblick ${y}</b><small>${y === nowY ? 'Stand heute' : 'Dein Guinness-Jahr in Zahlen'}</small></span>
+      </button>` : ''}
+
       <div class="kpis">
         <div class="kpi"><b>${fmtNum(s.total)}</b><span>Guinness gesamt</span></div>
         <div class="kpi"><b>${fmtNum(s.total * LITERS, s.total * LITERS < 100 ? 1 : 0)}</b><span>Liter</span></div>
@@ -869,6 +1288,19 @@ async function viewStats(alive) {
         ${projection}
       </section>
 
+      ${s.pubList.length ? `
+      <section class="card">
+        <h3>Pubs <span class="muted small">${s.untagged ? `${s.untagged} ohne Pub` : ''}</span></h3>
+        <ul class="pubstats">${s.pubList.slice(0, 8).map((p) => {
+          const fav = [...p.users.entries()].sort((a, b) => b[1] - a[1])[0];
+          return `<li>
+            <span class="pub-main"><span class="name">${esc(pubName(p.id))}</span>
+              <span class="bar"><i style="width:${(p.count / topPub) * 100}%"></i></span>
+              <small class="muted">Ø ${fmtEur(p.spent / p.count)} · am öftesten ${esc(prof(fav[0]).username)}</small></span>
+            <b>${p.count}</b></li>`;
+        }).join('')}</ul>
+      </section>` : ''}
+
       <section class="card">
         <h3>Pro Monat <span class="legend"><i class="lg-all"></i>alle <i class="lg-me"></i>du</span></h3>
         <div class="months">${s.months.map((v, i) => `
@@ -892,11 +1324,13 @@ async function viewStats(alive) {
         <ul class="facts">
           ${s.record ? fact('Rekordabend', `${esc(prof(s.record.id).username)} · ${s.record.count} Guinness`, fmtDay(s.record.day)) : ''}
           ${s.regular ? fact('Stammgast', esc(prof(s.regular.id).username), `an ${s.regular.days.size} Abenden dabei`) : ''}
+          ${s.pubList[0] ? fact('Stammlokal', esc(pubName(s.pubList[0].id)), `${s.pubList[0].count} Guinness`) : ''}
+          ${s.pricyPub ? fact('Teuerster Pub', esc(pubName(s.pricyPub.id)), `Ø ${fmtEur(s.pricyPub.spent / s.pricyPub.count)}`) : ''}
           ${s.photoKing ? fact('Foto-König:in', esc(prof(s.photoKing.id).username), `${s.photoKing.photos} Fotos`) : ''}
           ${s.bigSpender?.spent ? fact('Spendierhosen', esc(prof(s.bigSpender.id).username), `${fmtEurShort(s.bigSpender.spent)} ausgegeben`) : ''}
-          ${s.priciest && Number(s.priciest.price) > 0 ? fact('Teuerstes Guinness', fmtEur(s.priciest.price), `${esc(prof(s.priciest.user_id).username)} · ${new Date(s.priciest.drunk_at).toLocaleDateString('de-AT', { day: 'numeric', month: 'short' })}`) : ''}
+          ${s.priciest && Number(s.priciest.price) > 0 ? fact('Teuerstes Guinness', fmtEur(s.priciest.price), `${esc(prof(s.priciest.user_id).username)} · ${fmtShortDate(s.priciest.drunk_at)}`) : ''}
           ${s.topMonth >= 0 ? fact('Stärkster Monat', MONTHS_LONG[s.topMonth], `${s.months[s.topMonth]} Guinness`) : ''}
-          ${s.topWeekday >= 0 ? fact('Lieblingstag', ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'][s.topWeekday], `${s.weekdays[s.topWeekday]} Guinness`) : ''}
+          ${s.topWeekday >= 0 ? fact('Lieblingstag', WEEKDAYS_LONG[s.topWeekday], `${s.weekdays[s.topWeekday]} Guinness`) : ''}
           ${s.first ? fact(`Erstes Guinness ${y}`, esc(prof(s.first.user_id).username), fmtDateTime(s.first.drunk_at)) : ''}
         </ul>
       </section>`}
@@ -905,6 +1339,296 @@ async function viewStats(alive) {
   $view.querySelectorAll('[data-y]').forEach((b) => {
     b.onclick = () => { state.statsYear += Number(b.dataset.y); route(); };
   });
+  document.getElementById('wrapped')?.addEventListener('click', () => openWrapped(y, rows));
+}
+
+/* ============================================================
+   Jahresrückblick
+   ============================================================ */
+function longestWeekStreak(dayKeys) {
+  const weeks = [...new Set([...dayKeys].map((k) => {
+    const [y, m, d] = k.split('-').map(Number);
+    const dt = new Date(y, m - 1, d, 12);
+    dt.setDate(dt.getDate() - ((dt.getDay() + 6) % 7));
+    return Math.round(dt.getTime() / (7 * 86400e3));
+  }))].sort((a, b) => a - b);
+  let best = 0, run = 0, prev = null;
+  for (const w of weeks) { run = prev !== null && w === prev + 1 ? run + 1 : 1; best = Math.max(best, run); prev = w; }
+  return best;
+}
+
+async function buildWrapped(year, rows) {
+  if (!rows) rows = await fetchYearRows(year);
+  await ensureKnown(rows);
+  const s = computeStats(rows);
+  const meId = state.me.id;
+  const u = s.users.get(meId);
+  if (!u) return { year, empty: true };
+
+  const rank = rankOf(s.ranking, meId);
+  const activeCount = s.ranking.filter((x) => x.count > 0).length;
+  let recordDay = null;
+  for (const [day, c] of u.days) if (!recordDay || c > recordDay.c) recordDay = { day, c };
+  const favWd = u.weekdays.indexOf(Math.max(...u.weekdays));
+  const favMonth = u.months.indexOf(Math.max(...u.months));
+  const topPub = [...u.pubs.entries()].sort((a, b) => b[1] - a[1])[0] || null;
+
+  // Guinness-Buddy: mit wem warst du an den meisten Abenden gemeinsam dabei?
+  let buddy = null;
+  for (const other of s.users.values()) {
+    if (other.id === meId) continue;
+    let shared = 0;
+    for (const k of u.days.keys()) if (other.days.has(k)) shared++;
+    if (shared && (!buddy || shared > buddy.shared)) buddy = { id: other.id, shared };
+  }
+
+  // Bestes Foto: meiste Sláintes
+  let bestPhoto = null;
+  const photoRows = u.rows.filter((r) => r.photo_path);
+  if (photoRows.length) {
+    const counts = new Map();
+    for (let i = 0; i < photoRows.length; i += 100) {
+      const ids = photoRows.slice(i, i + 100).map((r) => r.id);
+      const { data } = await sb.from('cheers').select('pint_id').in('pint_id', ids);
+      for (const c of data || []) counts.set(c.pint_id, (counts.get(c.pint_id) || 0) + 1);
+    }
+    bestPhoto = [...photoRows].sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || new Date(b.drunk_at) - new Date(a.drunk_at))[0];
+    bestPhoto.cheers = counts.get(bestPhoto.id) || 0;
+  }
+
+  const sorted = [...u.rows].sort((a, b) => new Date(a.drunk_at) - new Date(b.drunk_at));
+  return {
+    year, empty: false, name: state.me.username, color: state.me.color,
+    count: u.count, liters: u.count * LITERS, spent: u.spent, avg: u.spent / u.count,
+    rank, activeCount, top3: s.ranking.filter((x) => x.count > 0).slice(0, 3),
+    nights: u.days.size, streak: longestWeekStreak(u.days.keys()),
+    recordDay, favWd, favWdCount: u.weekdays[favWd], favMonth, favMonthCount: u.months[favMonth],
+    topPub, pubCount: u.pubs.size, buddy, bestPhoto, photos: u.photos,
+    first: sorted[0], last: sorted[sorted.length - 1],
+    crew: { total: s.total, liters: s.total * LITERS, spent: s.spent, nights: s.nights },
+  };
+}
+
+function wrappedSlides(w) {
+  const name = esc(w.name);
+  const slides = [];
+  const fass = w.liters / 50;
+  slides.push({ bg: 'stout', html: `
+    <p class="w-kicker">${esc(GROUP)}</p>
+    <div class="w-glass">${pintSvg()}</div>
+    <h2 class="w-title">Dein Guinness-Jahr ${w.year}</h2>
+    <p class="w-text">${name}, lehn dich zurück. Hier kommt dein Jahr in Zahlen.</p>` });
+  slides.push({ bg: 'gold', html: `
+    <p class="w-kicker">Getrunken</p>
+    <p class="w-big">${fmtNum(w.count)}</p>
+    <p class="w-text">Guinness – das sind <b>${fmtNum(w.liters, w.liters < 100 ? 1 : 0)} Liter</b>${fass >= 0.2 ? `, also ${fmtNum(fass, 1)} Fässer à 50 l` : ''}.</p>
+    <p class="w-sub">Das erste am ${fmtShortDate(w.first.drunk_at)}, das letzte am ${fmtShortDate(w.last.drunk_at)}</p>` });
+  slides.push({ bg: 'cream', html: `
+    <p class="w-kicker">Ausgegeben</p>
+    <p class="w-big">${fmtEur(w.spent, 0)}</p>
+    <p class="w-text">Im Schnitt <b>${fmtEur(w.avg)}</b> pro Guinness.</p>
+    <p class="w-sub">Gut investiert. Sláinte!</p>` });
+  slides.push({ bg: 'ruby', html: `
+    <p class="w-kicker">Rangliste</p>
+    <p class="w-big">${w.rank === 1 ? '🥇' : `Platz ${w.rank}`}</p>
+    <p class="w-text">${w.rank === 1 ? `Du bist die Nummer 1 der ${esc(GROUP)}!` : `von ${w.activeCount} in der ${esc(GROUP)}.`}</p>
+    <ol class="w-podium">${w.top3.map((x, i) => `<li>${['🥇', '🥈', '🥉'][i]} <span>${esc(prof(x.id).username)}</span><b>${x.count}</b></li>`).join('')}</ol>` });
+  if (w.recordDay) slides.push({ bg: 'stout', html: `
+    <p class="w-kicker">Dein Rekordabend</p>
+    <p class="w-big">${w.recordDay.c}</p>
+    <p class="w-text">Guinness am <b>${fmtDay(w.recordDay.day)}</b>.</p>
+    <p class="w-sub">Was für ein Abend.</p>` });
+  slides.push({ bg: 'gold', html: `
+    <p class="w-kicker">Dabei</p>
+    <p class="w-big">${w.nights}</p>
+    <p class="w-text">Abende mit Guinness.${w.streak > 1 ? ` Längste Serie: <b>${w.streak} Wochen</b> am Stück.` : ''}</p>
+    <p class="w-sub">Lieblingstag: <b>${WEEKDAYS_LONG[w.favWd]}</b> (${w.favWdCount}) · stärkster Monat: <b>${MONTHS_LONG[w.favMonth]}</b> (${w.favMonthCount})</p>` });
+  if (w.topPub) slides.push({ bg: 'cream', html: `
+    <p class="w-kicker">Dein Stammlokal</p>
+    <p class="w-big w-pub">${esc(pubName(w.topPub[0]))}</p>
+    <p class="w-text"><b>${w.topPub[1]}</b> Guinness dort${w.pubCount > 1 ? ` – insgesamt warst du in <b>${w.pubCount} Pubs</b>` : ''}.</p>` });
+  if (w.buddy) slides.push({ bg: 'ruby', html: `
+    <p class="w-kicker">Dein Guinness-Buddy</p>
+    <div class="w-avatar">${avatar(prof(w.buddy.id), 'xl')}</div>
+    <p class="w-big w-pub">${esc(prof(w.buddy.id).username)}</p>
+    <p class="w-text">An <b>${w.buddy.shared} Abenden</b> wart ihr beide dabei.</p>` });
+  if (w.bestPhoto) slides.push({ bg: 'stout', html: `
+    <p class="w-kicker">Dein Foto des Jahres</p>
+    <img class="w-photo" src="${esc(photoUrl(w.bestPhoto.photo_path))}" alt="">
+    <p class="w-text">${w.bestPhoto.cheers ? `<b>${w.bestPhoto.cheers}× Sláinte</b> · ` : ''}${fmtShortDate(w.bestPhoto.drunk_at)}${w.bestPhoto.pub_id ? ` · ${esc(pubName(w.bestPhoto.pub_id))}` : ''}</p>` });
+  slides.push({ bg: 'gold', html: `
+    <p class="w-kicker">Die ganze Crew</p>
+    <p class="w-big">${fmtNum(w.crew.total)}</p>
+    <p class="w-text">Guinness gemeinsam: <b>${fmtNum(w.crew.liters, 0)} Liter</b> und <b>${fmtEur(w.crew.spent, 0)}</b> an ${w.crew.nights} Abenden.</p>` });
+  slides.push({ bg: 'stout', final: true, html: `
+    <div class="w-glass">${pintSvg()}</div>
+    <h2 class="w-title">Sláinte auf ${w.year + 1}!</h2>
+    <p class="w-text">Teile deinen Rückblick mit der Runde.</p>
+    <div class="w-actions">
+      <button class="btn primary" data-w="share">${ICON.share}<span>Als Bild teilen</span></button>
+      <button class="btn ghost" data-w="restart">Nochmal ansehen</button>
+    </div>` });
+  return slides;
+}
+
+async function openWrapped(year, rows) {
+  const el = document.createElement('div');
+  el.className = 'wrapped';
+  el.setAttribute('role', 'dialog');
+  el.innerHTML = `<div class="loading">${pintSvg('spin')}</div>`;
+  document.body.append(el);
+  document.body.classList.add('no-scroll');
+  requestAnimationFrame(() => el.classList.add('open'));
+
+  let timer;
+  const close = () => {
+    clearTimeout(timer);
+    el.classList.remove('open');
+    document.body.classList.remove('no-scroll');
+    setTimeout(() => el.remove(), 250);
+  };
+
+  let w;
+  try { w = await buildWrapped(year, rows); } catch (e) { close(); return fail(e); }
+  if (!el.isConnected) return;
+  if (w.empty) {
+    el.innerHTML = `<div class="w-slide bg-stout show"><p class="w-kicker">${year}</p><h2 class="w-title">Noch kein Guinness in ${year}</h2><p class="w-text">Das lässt sich ändern.</p></div><button class="w-close" aria-label="Schließen">${ICON.close}</button>`;
+    el.querySelector('.w-close').onclick = close;
+    return;
+  }
+
+  const slides = wrappedSlides(w);
+  el.innerHTML = `
+    <div class="w-progress">${slides.map(() => '<i><b></b></i>').join('')}</div>
+    <button class="w-close" aria-label="Schließen">${ICON.close}</button>
+    <div class="w-stage">${slides.map((s, i) => `<section class="w-slide bg-${s.bg}" data-i="${i}">${s.html}</section>`).join('')}</div>`;
+
+  const $slides = [...el.querySelectorAll('.w-slide')];
+  const $bars = [...el.querySelectorAll('.w-progress i')];
+  let idx = 0;
+  const DURATION = 6500;
+
+  const show = (i) => {
+    idx = Math.max(0, Math.min(slides.length - 1, i));
+    $slides.forEach((s, j) => s.classList.toggle('show', j === idx));
+    $bars.forEach((b, j) => { b.className = j < idx ? 'done' : j === idx ? 'now' : ''; b.style.setProperty('--d', `${DURATION}ms`); });
+    clearTimeout(timer);
+    if (!slides[idx].final) timer = setTimeout(() => show(idx + 1), DURATION);
+  };
+
+  el.querySelector('.w-close').onclick = close;
+  el.querySelector('.w-stage').addEventListener('click', async (e) => {
+    const action = e.target.closest('[data-w]')?.dataset.w;
+    if (action === 'share') { e.stopPropagation(); return shareWrapped(w).catch(fail); }
+    if (action === 'restart') { e.stopPropagation(); return show(0); }
+    if (e.target.closest('button')) return;
+    const x = e.clientX / window.innerWidth;
+    show(x < 0.3 ? idx - 1 : idx + 1);
+  });
+  // Wischen
+  let sx = null;
+  el.addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; }, { passive: true });
+  el.addEventListener('touchend', (e) => {
+    if (sx === null) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    sx = null;
+    if (Math.abs(dx) > 50) show(dx < 0 ? idx + 1 : idx - 1);
+  });
+  document.addEventListener('keydown', function onKey(e) {
+    if (!el.isConnected) return document.removeEventListener('keydown', onKey);
+    if (e.key === 'Escape') close();
+    if (e.key === 'ArrowRight') show(idx + 1);
+    if (e.key === 'ArrowLeft') show(idx - 1);
+  });
+  show(0);
+}
+
+// Teilbares Bild (1080 × 1920) mit Canvas zeichnen
+async function renderWrappedImage(w) {
+  try { await Promise.all([document.fonts.load('800 80px Fraunces'), document.fonts.load('500 40px Inter')]); } catch { /* Fallback-Schrift */ }
+  const W = 1080, H = 1920;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const serif = '"Fraunces", Georgia, serif';
+  const sans = '"Inter", system-ui, sans-serif';
+  const cream = '#efe3c8', gold = '#caa553', muted = '#a89c8b';
+
+  const bg = g.createRadialGradient(W / 2, -200, 100, W / 2, 300, 1500);
+  bg.addColorStop(0, '#3b2516'); bg.addColorStop(0.55, '#140c07'); bg.addColorStop(1, '#0b0806');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+
+  // Glas
+  const glass = new Path2D('M10 4H54C56 14 58 22 56 34L49 88Q48.5 92 45 92H19Q15.5 92 15 88L8 34C6 22 8 14 10 4Z');
+  g.save();
+  g.translate(W / 2 - 64 * 1.35, 80);
+  g.scale(2.7, 2.7);
+  g.save(); g.clip(glass);
+  const st = g.createLinearGradient(0, 0, 64, 0); st.addColorStop(0, '#120a06'); st.addColorStop(0.55, '#2b150b'); st.addColorStop(1, '#0b0604');
+  g.fillStyle = st; g.fillRect(0, 0, 64, 96);
+  g.fillStyle = '#f2e7cf'; g.fillRect(0, 0, 64, 19);
+  g.restore();
+  g.strokeStyle = 'rgba(239,227,200,.45)'; g.lineWidth = 1.2; g.stroke(glass);
+  g.restore();
+
+  g.textAlign = 'center';
+  g.fillStyle = gold; g.font = `600 34px ${sans}`;
+  g.fillText(GROUP.toUpperCase().split('').join(String.fromCharCode(8202)), W / 2, 400);
+  g.fillStyle = cream; g.font = `800 92px ${serif}`;
+  g.fillText(`Mein Guinness-Jahr`, W / 2, 505);
+  g.fillText(String(w.year), W / 2, 608);
+  g.fillStyle = muted; g.font = `500 40px ${sans}`;
+  g.fillText(w.name, W / 2, 680);
+
+  const tiles = [
+    [fmtNum(w.count), 'Guinness'],
+    [`${fmtNum(w.liters, w.liters < 100 ? 1 : 0)} l`, 'Liter'],
+    [fmtEur(w.spent, 0), 'ausgegeben'],
+    [w.rank === 1 ? '🥇 1' : `Platz ${w.rank}`, `von ${w.activeCount}`],
+    [String(w.nights), 'Abende'],
+    [w.recordDay ? String(w.recordDay.c) : '–', 'am Rekordabend'],
+  ];
+  const tw = 440, th = 200, gx = 40, x0 = (W - (tw * 2 + gx)) / 2, y0 = 750;
+  tiles.forEach(([val, label], i) => {
+    const x = x0 + (i % 2) * (tw + gx), y = y0 + Math.floor(i / 2) * (th + 32);
+    g.fillStyle = 'rgba(239,227,200,0.06)';
+    g.beginPath(); g.roundRect ? g.roundRect(x, y, tw, th, 34) : g.rect(x, y, tw, th); g.fill();
+    g.strokeStyle = 'rgba(239,227,200,0.12)'; g.lineWidth = 2; g.stroke();
+    g.textAlign = 'left';
+    g.fillStyle = cream; g.font = `800 78px ${serif}`;
+    g.fillText(val, x + 36, y + 105, tw - 60);
+    g.fillStyle = muted; g.font = `500 32px ${sans}`;
+    g.fillText(label, x + 38, y + 158, tw - 60);
+  });
+
+  g.textAlign = 'center';
+  let y = y0 + 3 * (th + 32) + 70;
+  const line = (label, value) => {
+    g.fillStyle = muted; g.font = `500 32px ${sans}`; g.fillText(label, W / 2, y);
+    g.fillStyle = cream; g.font = `700 50px ${serif}`; g.fillText(value, W / 2, y + 62, W - 160);
+    y += 135;
+  };
+  if (w.topPub) line('Stammlokal', pubName(w.topPub[0]));
+  if (w.buddy) line('Guinness-Buddy', prof(w.buddy.id).username);
+
+  g.fillStyle = gold; g.font = `800 56px ${serif}`;
+  g.fillText('Sláinte!', W / 2, H - 70);
+  return new Promise((res) => c.toBlob(res, 'image/png'));
+}
+
+async function shareWrapped(w) {
+  const blob = await renderWrappedImage(w);
+  const file = new File([blob], `guinness-jahr-${w.year}.png`, { type: 'image/png' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: `Mein Guinness-Jahr ${w.year}` }); } catch (e) { if (e.name !== 'AbortError') throw e; }
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast('Bild gespeichert');
 }
 
 /* ============================================================
@@ -953,21 +1677,26 @@ async function viewMe(alive) {
   const mineById = new Map();
   let offset = 0;
   const PAGE = 20;
+  const itemHtml = (p) => `
+    <li data-id="${p.id}">
+      ${p.photo_path ? `<img class="thumb" src="${esc(photoUrl(p.photo_path))}" alt="" loading="lazy">` : `<span class="thumb none">${pintSvg()}</span>`}
+      <span class="li-main"><span>${fmtDateTime(p.drunk_at)}</span>
+        <button class="pub-link" data-pub>${ICON.pin}<span>${p.pub_id ? esc(pubName(p.pub_id)) : 'Pub zuordnen'}</span></button>
+        ${p.caption ? `<small class="muted">${esc(p.caption)}</small>` : ''}</span>
+      <button class="price-btn" data-price aria-label="Preis ändern">${fmtEur(p.price)}</button>
+      <button class="icon-btn" data-del aria-label="Löschen">${ICON.trash}</button>
+    </li>`;
+
   async function loadMine() {
-    const { data, error } = await sb.from('pints').select('id, drunk_at, photo_path, caption, price').eq('user_id', me.id)
+    const { data, error } = await sb.from('pints').select('id, drunk_at, photo_path, caption, price, pub_id').eq('user_id', me.id)
       .order('drunk_at', { ascending: false }).order('id', { ascending: false }).range(offset, offset + PAGE - 1);
     if (error) throw error;
+    await ensureKnown(data);
     if (!alive()) return;
     if (!offset && !data.length) $list.innerHTML = '<li class="muted">Noch nichts eingetragen.</li>';
     for (const p of data) {
       mineById.set(p.id, p);
-      $list.insertAdjacentHTML('beforeend', `
-        <li data-id="${p.id}">
-          ${p.photo_path ? `<img class="thumb" src="${esc(photoUrl(p.photo_path))}" alt="" loading="lazy">` : `<span class="thumb none">${pintSvg()}</span>`}
-          <span class="li-main"><span>${fmtDateTime(p.drunk_at)}</span>${p.caption ? `<small class="muted">${esc(p.caption)}</small>` : ''}</span>
-          <button class="price-btn" data-price aria-label="Preis ändern">${fmtEur(p.price)}</button>
-          <button class="icon-btn" data-del aria-label="Löschen">${ICON.trash}</button>
-        </li>`);
+      $list.insertAdjacentHTML('beforeend', itemHtml(p));
     }
     offset += data.length;
     $more.hidden = data.length < PAGE;
@@ -975,27 +1704,46 @@ async function viewMe(alive) {
   await loadMine();
   $more.onclick = () => loadMine().catch(fail);
 
+  const repaint = (li, p) => { li.outerHTML = itemHtml(p); };
+
   $list.addEventListener('click', async (e) => {
+    const li = e.target.closest('li');
+    const p = li && mineById.get(Number(li.dataset.id));
+    if (!p) return;
+
     if (e.target.closest('[data-price]')) {
-      const li = e.target.closest('li');
-      const p = mineById.get(Number(li.dataset.id));
-      if (!p) return;
       return openPriceEditor({
         title: 'Preis ändern',
         note: `Guinness vom ${fmtDateTime(p.drunk_at)}`,
         value: Number(p.price),
         onSave: async (v) => {
+          state.lastLocalWrite = Date.now();
           const { error } = await sb.from('pints').update({ price: v }).eq('id', p.id);
           if (error) throw error;
+          p.price = v;
+          repaint(li, p);
           toast(`Preis geändert: ${fmtEur(v)}`);
-          rerender();
         },
       });
     }
+
+    if (e.target.closest('[data-pub]')) {
+      return openPubPicker({
+        title: 'Pub für dieses Guinness',
+        selectedId: p.pub_id,
+        onSelect: async (id) => {
+          state.lastLocalWrite = Date.now();
+          const { error } = await sb.from('pints').update({ pub_id: id }).eq('id', p.id);
+          if (error) throw error;
+          p.pub_id = id;
+          repaint(li, p);
+          toast(id ? `📍 ${pubName(id)}` : 'Pub entfernt');
+        },
+      });
+    }
+
     if (!e.target.closest('[data-del]')) return;
-    const li = e.target.closest('li');
-    const p = mineById.get(Number(li.dataset.id));
-    if (!p || !confirm(`Guinness vom ${fmtDateTime(p.drunk_at)} löschen?${p.photo_path ? ' Das Foto wird mitgelöscht.' : ''}`)) return;
+    if (!confirm(`Guinness vom ${fmtDateTime(p.drunk_at)} löschen?${p.photo_path ? ' Das Foto wird mitgelöscht.' : ''}`)) return;
     try { await deletePint(p); li.remove(); offset = Math.max(0, offset - 1); toast('Gelöscht'); } catch (err) { fail(err); }
   });
 
@@ -1007,12 +1755,14 @@ async function viewMe(alive) {
       .eq('id', me.id).select().single();
     if (error) return fail(error);
     state.me = data;
+    lsSet('cache:me', data);
     state.profiles.set(data.id, data);
     toast('Gespeichert');
     rerender();
   };
 
   document.getElementById('logout').onclick = async () => {
+    stopLive();
     await sb.auth.signOut();
   };
 }
@@ -1023,11 +1773,27 @@ async function viewMe(alive) {
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   state.installPrompt = e;
-  if (state.me && currentRoute() === 'track' && !document.getElementById('install-btn')) rerender();
+  if (state.me && currentRoute() === 'track' && !document.getElementById('install-btn') && !overlayOpen()) rerender();
 });
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
+
+async function goOnline() {
+  updateNetbar();
+  if (!state.me) return;
+  if (state.offlineOnly) {
+    // offline gestartet: Login jetzt nachholen
+    const { data } = await sb.auth.getSession();
+    if (!data.session) { state.offlineOnly = false; state.me = null; return route(); }
+    state.session = data.session;
+    state.offlineOnly = false;
+    try { await loadMe(); } catch { /* bleibt beim Cache */ }
+    startLive();
+  }
+  await flushQueue();
+  if (currentRoute() === 'track' && !overlayOpen()) rerender();
 }
 
 async function init() {
@@ -1038,27 +1804,48 @@ async function init() {
     state.session = data.session;
     if (state.session) await loadMe();
   } catch (e) {
-    fail(e);
+    if (!isNetErr(e)) fail(e);
+  }
+
+  // Offline gestartet und Sitzung konnte nicht erneuert werden: mit Cache weiter
+  if (!state.session && navigator.onLine === false) {
+    const cached = lsGet('cache:me');
+    if (cached) {
+      state.offlineOnly = true;
+      state.me = cached;
+      state.session = { user: { id: cached.id, email: '' } };
+      useCachedLists();
+    }
   }
 
   sb.auth.onAuthStateChange((event, session) => {
     // Supabase empfiehlt, im Callback keine weiteren Supabase-Aufrufe direkt zu awaiten
     setTimeout(async () => {
       if (event === 'PASSWORD_RECOVERY') openPasswordReset();
+      if (!session && state.offlineOnly) return;
       const prev = state.session?.user?.id;
       const next = session?.user?.id;
       state.session = session;
       if (prev !== next) {
+        stopLive();
         state.me = null;
         state.profiles = new Map();
+        state.pubs = new Map();
         if (session) { try { await loadMe(); } catch (e) { fail(e); } }
         if (!session) location.hash = '';
+        if (state.me) { startLive(); flushQueue(); }
         route();
       }
     }, 0);
   });
 
   window.addEventListener('hashchange', () => route());
+  window.addEventListener('online', goOnline);
+  window.addEventListener('offline', () => { updateNetbar(); if (currentRoute() === 'track' && !overlayOpen()) rerender(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') flushQueue(); });
+  setInterval(() => { if (myQueue().length) flushQueue(); }, 20000);
+
+  if (state.me && !state.offlineOnly) { startLive(); flushQueue(); }
   route();
 }
 

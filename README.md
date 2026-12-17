@@ -8,6 +8,10 @@ Statische Web-App (PWA) für GitHub Pages. Login, Daten und Fotos laufen über *
 - **Preis pro Guinness** (Standard 5,90 €, in `config.js` änderbar): Jede:r stellt seinen Preis in der App ein, einzelne Einträge lassen sich unter „Ich“ korrigieren. Die Statistik zeigt Ausgaben, Ø-Preis, Spendierhosen und das teuerste Guinness.
 - **Feed** mit Fotos: Jedes gepostete Foto zählt automatisch als **+1 Guinness**. Fotos lassen sich auch an das gerade getrackte Guinness hängen, dann zählt es nicht doppelt. „Sláinte“-Reaktion per Button oder Doppeltipp.
 - **Statistik pro Jahr:** Rangliste, Liter, Abende, Monats- und Wochentagsverteilung, Auszeichnungen (Rekordabend, Stammgast, Foto-König:in …) und eine Hochrechnung
+- **Pubs:** Pub für den Abend wählen oder neu anlegen; der zuletzt dort bezahlte Preis wird übernommen. Statistik mit Stammlokal, Ø-Preis pro Pub und „Teuerster Pub“.
+- **Offline-Modus:** +1 und Nachtragen funktionieren ohne Netz (z. B. im Keller-Pub). Einträge werden gemerkt und automatisch gesendet, sobald wieder Verbindung da ist – ohne Doppelungen.
+- **Live-Updates:** Was die anderen eintragen, erscheint sofort (Hinweis + aktualisierte Zahlen, neue Fotos im Feed, Sláinte-Zähler live).
+- **Jahresrückblick:** Story-Slides mit deinem Guinness-Jahr (Menge, Ausgaben, Platz, Rekordabend, Stammlokal, Guinness-Buddy, Foto des Jahres) und als Bild teilbar. Erscheint ab Mitte Dezember auf der Startseite, jederzeit über die Statistik.
 - Ein Abend zählt bis 6 Uhr früh, d. h. das 1-Uhr-Guinness gehört noch zum Freitag.
 - Installierbar auf dem Handy („Zum Home-Bildschirm“), startet dann im Vollbild wie eine App
 
