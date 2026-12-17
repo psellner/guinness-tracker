@@ -302,6 +302,7 @@ function startLive() {
   state.live = sb.channel('slainte-live')
     .on('postgres_changes', { event: '*', schema: 'public', table: 'pints' }, (p) => onPintChange(p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'cheers' }, (p) => state.feedHook?.('cheer', p))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'g_ratings' }, (p) => state.feedHook?.('rating', p))
     .subscribe();
 }
 function stopLive() {
@@ -334,6 +335,49 @@ async function onPintChange({ eventType, new: row, old }) {
   }
   state.feedHook?.('pint', { eventType, rec });
   scheduleLiveRefresh();
+}
+
+/* ============================================================
+   Split the G (Bewertung 1–5)
+   ============================================================ */
+const G_LABELS = ['', 'Daneben', 'Knapp vorbei', 'Ganz okay', 'Fast perfekt', 'Perfekt gesplittet'];
+const avgOf = (list) => (list.length ? list.reduce((a, r) => a + Number(r.score), 0) / list.length : 0);
+const fmtScore = (v) => fmtNum(v, 1);
+
+function gStarsInput(selected = 0, act = 'rate') {
+  return `<span class="g-stars" role="radiogroup" aria-label="Split the G">${[1, 2, 3, 4, 5].map((v) =>
+    `<button type="button" class="g-star ${v <= selected ? 'on' : ''}" data-act="${act}" data-v="${v}" role="radio" aria-checked="${v === selected}" title="${G_LABELS[v]}">★</button>`).join('')}</span>`;
+}
+
+function gRow(p) {
+  const mine = p.ratings.find((r) => r.user_id === state.me.id)?.score || 0;
+  const n = p.ratings.length;
+  const names = p.ratings.map((r) => `${prof(r.user_id).username}: ${r.score}`).join(', ');
+  return `<div class="gsplit">
+    <span class="g-label">Split the G</span>
+    ${gStarsInput(mine)}
+    <span class="g-avg" title="${esc(names)}">${n ? `Ø <b>${fmtScore(avgOf(p.ratings))}</b> · ${n}` : 'noch offen'}</span>
+  </div>`;
+}
+
+async function saveRating(pintId, score) {
+  state.lastLocalWrite = Date.now();
+  const q = score
+    ? sb.from('g_ratings').upsert({ pint_id: pintId, user_id: state.me.id, score }, { onConflict: 'pint_id,user_id' })
+    : sb.from('g_ratings').delete().eq('pint_id', pintId).eq('user_id', state.me.id);
+  const { error } = await q;
+  if (error) throw error;
+}
+
+// Bewertungen in Blöcken zu je 100 Fotos laden
+async function fetchRatings(pintIds) {
+  const out = [];
+  for (let i = 0; i < pintIds.length; i += 100) {
+    const { data, error } = await sb.from('g_ratings').select('pint_id, user_id, score').in('pint_id', pintIds.slice(i, i + 100));
+    if (error) throw error;
+    out.push(...data);
+  }
+  return out;
 }
 
 /* ============================================================
@@ -388,12 +432,23 @@ function openComposer(file, { pint } = {}) {
         <label>Wann? <input type="datetime-local" name="when" value="${toLocalInput(new Date())}" max="${toLocalInput(new Date())}"></label>
         <label>Preis (€) <input name="price" inputmode="decimal" value="${priceInput(myPrice())}"></label>
       </div>`}
+      <div class="g-self"><span class="field-label">Split the G? <span class="muted" id="g-self-label">optional</span></span>${gStarsInput(0, 'self')}</div>
       <p class="muted small">${attach ? 'Wird an dein letztes Guinness gehängt – zählt nicht doppelt.' : `Zählt automatisch als +1 Guinness${pubId ? ` · ${esc(pubName(pubId))}` : ''}.`}</p>
       <div class="row">
         <button class="btn ghost" data-close>Abbrechen</button>
         <button class="btn primary" id="post">Posten</button>
       </div>
     </div>`, { onClose: () => URL.revokeObjectURL(preview) });
+
+  let selfScore = 0;
+  m.el.querySelector('.g-self').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-act=self]');
+    if (!b) return;
+    const v = Number(b.dataset.v);
+    selfScore = selfScore === v ? 0 : v;
+    m.el.querySelectorAll('.g-self .g-star').forEach((s) => s.classList.toggle('on', Number(s.dataset.v) <= selfScore));
+    m.el.querySelector('#g-self-label').textContent = selfScore ? G_LABELS[selfScore] : 'optional';
+  });
 
   const btn = m.el.querySelector('#post');
   btn.onclick = async () => {
@@ -413,12 +468,14 @@ function openComposer(file, { pint } = {}) {
       if (attach) {
         const { error } = await sb.from('pints').update({ photo_path: path, caption }).eq('id', pint.id);
         if (error) throw error;
+        if (selfScore) await saveRating(pint.id, selfScore).catch(fail);
       } else {
         const whenVal = m.el.querySelector('[name=when]').value;
         let when = whenVal ? new Date(whenVal) : new Date();
         if (when > new Date()) when = new Date();
         const recent = Date.now() - when.getTime() < 8 * 3600e3;
-        await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price, pub_id: recent ? pubId : null });
+        const created = await addPint({ photo_path: path, caption, drunk_at: when.toISOString(), price, pub_id: recent ? pubId : null });
+        if (selfScore) await saveRating(created.id, selfScore).catch(fail);
       }
       m.close();
       toast(attach ? 'Foto hinzugefügt 📸' : 'Gepostet – +1 Guinness 🍺');
@@ -984,6 +1041,7 @@ function postHtml(p) {
         <span class="burst">🍻</span>
       </div>
       <footer>
+        ${gRow(p)}
         ${cheerBtn(p)}
         ${p.caption ? `<p class="caption"><b>${esc(u.username)}</b> ${esc(p.caption)}</p>` : ''}
       </footer>
@@ -1023,10 +1081,15 @@ async function viewFeed(alive) {
       .range(offset, offset + FEED_PAGE - 1);
     if (error) throw error;
     let cheers = [];
+    let ratings = [];
     if (data.length) {
-      const r = await sb.from('cheers').select('pint_id, user_id').in('pint_id', data.map((p) => p.id));
+      const [r, rt] = await Promise.all([
+        sb.from('cheers').select('pint_id, user_id').in('pint_id', data.map((p) => p.id)),
+        fetchRatings(data.map((p) => p.id)),
+      ]);
       if (r.error) throw r.error;
       cheers = r.data;
+      ratings = rt;
     }
     await ensureKnown([...data, ...cheers]);
     if (!alive()) return;
@@ -1035,6 +1098,7 @@ async function viewFeed(alive) {
     }
     for (const p of data) {
       p.cheers = cheers.filter((c) => c.pint_id === p.id).map((c) => c.user_id);
+      p.ratings = ratings.filter((r) => r.pint_id === p.id).map(({ user_id, score }) => ({ user_id, score }));
       byId.set(p.id, p);
       $posts.insertAdjacentHTML('beforeend', postHtml(p));
     }
@@ -1049,6 +1113,22 @@ async function viewFeed(alive) {
   document.getElementById('upload').onclick = () => pickPhoto((f) => openComposer(f));
   $newPosts.onclick = () => route();
 
+  const paintG = (p) => {
+    const art = $posts.querySelector(`.post[data-id="${p.id}"]`);
+    if (art) art.querySelector('.gsplit').outerHTML = gRow(p);
+  };
+
+  async function rate(p, v) {
+    const before = p.ratings;
+    const mine = before.find((r) => r.user_id === state.me.id)?.score || 0;
+    const score = mine === v ? 0 : v;
+    p.ratings = before.filter((r) => r.user_id !== state.me.id);
+    if (score) p.ratings.push({ user_id: state.me.id, score });
+    paintG(p);
+    if (score) { navigator.vibrate?.(12); toast(`Split the G: ${G_LABELS[score]}`); }
+    try { await saveRating(p.id, score); } catch (e) { p.ratings = before; paintG(p); fail(e); }
+  }
+
   const paintCheers = (p) => {
     const art = $posts.querySelector(`.post[data-id="${p.id}"]`);
     if (art) art.querySelector('.cheer').outerHTML = cheerBtn(p);
@@ -1061,6 +1141,15 @@ async function viewFeed(alive) {
       if ((eventType === 'INSERT' || eventType === 'UPDATE') && rec.photo_path && !byId.has(rec.id) && rec.user_id !== state.me.id) $newPosts.hidden = false;
       if (eventType === 'DELETE' && byId.has(rec.id)) { $posts.querySelector(`.post[data-id="${rec.id}"]`)?.remove(); byId.delete(rec.id); }
       return;
+    }
+    if (kind === 'rating') {
+      const { eventType, new: n, old: o } = payload;
+      const r = n && n.pint_id ? n : o;
+      const p = r && byId.get(r.pint_id);
+      if (!p || r.user_id === state.me.id) return;
+      p.ratings = p.ratings.filter((x) => x.user_id !== r.user_id);
+      if (eventType !== 'DELETE') p.ratings.push({ user_id: r.user_id, score: r.score });
+      return paintG(p);
     }
     const { eventType, new: n, old: o } = payload;
     const c = n && n.pint_id ? n : o;
@@ -1098,6 +1187,7 @@ async function viewFeed(alive) {
     const act = actEl.dataset.act;
 
     if (act === 'cheer') return toggleCheer(p, art);
+    if (act === 'rate') return rate(p, Number(actEl.dataset.v));
 
     if (act === 'photo') { // Doppeltipp = Sláinte
       const t = Date.now();
@@ -1206,6 +1296,33 @@ function rankOf(ranking, id) {
   return mine;
 }
 
+function computeG(rows) {
+  const photos = new Map();
+  for (const r of rows) {
+    const pi = r.pints || {};
+    let ph = photos.get(r.pint_id);
+    if (!ph) photos.set(r.pint_id, (ph = { id: r.pint_id, owner: pi.user_id, photo_path: pi.photo_path, drunk_at: pi.drunk_at, pub_id: pi.pub_id, scores: [] }));
+    ph.scores.push(Number(r.score));
+  }
+  const list = [...photos.values()].map((p) => ({ ...p, n: p.scores.length, avg: p.scores.reduce((a, b) => a + b, 0) / p.scores.length }));
+  const users = new Map();
+  for (const p of list) {
+    let u = users.get(p.owner);
+    if (!u) users.set(p.owner, (u = { id: p.owner, photos: 0, sum: 0 }));
+    u.photos++; u.sum += p.avg;
+  }
+  const board = [...users.values()].map((u) => ({ ...u, avg: u.sum / u.photos })).sort((a, b) => b.avg - a.avg || b.photos - a.photos);
+  const best = [...list].sort((a, b) => Number(b.n >= 2) - Number(a.n >= 2) || b.avg - a.avg || b.n - a.n)[0] || null;
+  return { list, board, best };
+}
+
+async function fetchYearRatings(y) {
+  return fetchAll(() => sb.from('g_ratings').select('pint_id, user_id, score, pints!inner(user_id, drunk_at, photo_path, pub_id)')
+    .gte('pints.drunk_at', new Date(y, 0, 1).toISOString())
+    .lt('pints.drunk_at', new Date(y + 1, 0, 1).toISOString())
+    .order('pint_id').order('user_id'));
+}
+
 async function fetchYearRows(y) {
   return fetchAll(() => sb.from('pints').select('id, user_id, drunk_at, photo_path, price, pub_id')
     .gte('drunk_at', new Date(y, 0, 1).toISOString())
@@ -1216,9 +1333,10 @@ async function fetchYearRows(y) {
 async function viewStats(alive) {
   const y = state.statsYear;
   const nowY = new Date().getFullYear();
-  const [rows, firstRes] = await Promise.all([
+  const [rows, firstRes, gRows] = await Promise.all([
     fetchYearRows(y),
     sb.from('pints').select('drunk_at').order('drunk_at', { ascending: true }).limit(1),
+    fetchYearRatings(y),
   ]);
   if (firstRes.error) throw firstRes.error;
   await ensureKnown(rows);
@@ -1231,6 +1349,7 @@ async function viewStats(alive) {
   const maxW = Math.max(1, ...s.weekdays);
   const meCount = s.users.get(state.me.id)?.count || 0;
   const topPub = s.pubList[0]?.count || 0;
+  const g = computeG(gRows);
 
   // Rang mit Gleichstand
   let lastCount = null, lastRank = 0;
@@ -1301,6 +1420,26 @@ async function viewStats(alive) {
         }).join('')}</ul>
       </section>` : ''}
 
+      ${g.list.length ? `
+      <section class="card">
+        <h3>Split the G <span class="muted small">${g.list.length} ${g.list.length === 1 ? 'Foto' : 'Fotos'} bewertet</span></h3>
+        ${g.best ? `<div class="g-best">
+          <img src="${esc(photoUrl(g.best.photo_path))}" alt="" loading="lazy">
+          <div><span class="muted small">Bester Split</span><b>${esc(prof(g.best.owner).username)}</b>
+            <span class="g-score">★ ${fmtScore(g.best.avg)} <small class="muted">· ${g.best.n} ${g.best.n === 1 ? 'Wertung' : 'Wertungen'} · ${fmtShortDate(g.best.drunk_at)}</small></span></div>
+        </div>` : ''}
+        <ol class="ranking g-board">${g.board.map((u, i) => {
+          const p = prof(u.id);
+          return `<li class="${u.id === state.me.id ? 'me' : ''}">
+            <span class="pos">${['🥇', '🥈', '🥉'][i] || i + 1}</span>
+            ${avatar(p)}
+            <span class="rank-main"><span class="name">${esc(p.username)} <small class="muted">${u.photos} ${u.photos === 1 ? 'Foto' : 'Fotos'}</small></span>
+              <span class="bar"><i style="width:${(u.avg / 5) * 100}%; --c:${safeColor(p.color)}"></i></span></span>
+            <b>${fmtScore(u.avg)}</b>
+          </li>`;
+        }).join('')}</ol>
+      </section>` : ''}
+
       <section class="card">
         <h3>Pro Monat <span class="legend"><i class="lg-all"></i>alle <i class="lg-me"></i>du</span></h3>
         <div class="months">${s.months.map((v, i) => `
@@ -1327,6 +1466,7 @@ async function viewStats(alive) {
           ${s.pubList[0] ? fact('Stammlokal', esc(pubName(s.pubList[0].id)), `${s.pubList[0].count} Guinness`) : ''}
           ${s.pricyPub ? fact('Teuerster Pub', esc(pubName(s.pricyPub.id)), `Ø ${fmtEur(s.pricyPub.spent / s.pricyPub.count)}`) : ''}
           ${s.photoKing ? fact('Foto-König:in', esc(prof(s.photoKing.id).username), `${s.photoKing.photos} Fotos`) : ''}
+          ${g.board[0] ? fact('G-Meister:in', esc(prof(g.board[0].id).username), `Ø ${fmtScore(g.board[0].avg)} ★ bei ${g.board[0].photos} ${g.board[0].photos === 1 ? 'Foto' : 'Fotos'}`) : ''}
           ${s.bigSpender?.spent ? fact('Spendierhosen', esc(prof(s.bigSpender.id).username), `${fmtEurShort(s.bigSpender.spent)} ausgegeben`) : ''}
           ${s.priciest && Number(s.priciest.price) > 0 ? fact('Teuerstes Guinness', fmtEur(s.priciest.price), `${esc(prof(s.priciest.user_id).username)} · ${fmtShortDate(s.priciest.drunk_at)}`) : ''}
           ${s.topMonth >= 0 ? fact('Stärkster Monat', MONTHS_LONG[s.topMonth], `${s.months[s.topMonth]} Guinness`) : ''}
@@ -1396,8 +1536,28 @@ async function buildWrapped(year, rows) {
     bestPhoto.cheers = counts.get(bestPhoto.id) || 0;
   }
 
+  // Split the G: eigene bewertete Fotos
+  let g = null;
+  if (photoRows.length) {
+    const ratings = await fetchRatings(photoRows.map((r) => r.id)).catch(() => []);
+    const per = new Map();
+    for (const r of ratings) { if (!per.has(r.pint_id)) per.set(r.pint_id, []); per.get(r.pint_id).push(Number(r.score)); }
+    const rated = photoRows.filter((r) => per.has(r.id)).map((r) => {
+      const sc = per.get(r.id);
+      return { ...r, n: sc.length, avg: sc.reduce((a, b) => a + b, 0) / sc.length };
+    });
+    if (rated.length) {
+      g = {
+        photos: rated.length,
+        avg: rated.reduce((a, r) => a + r.avg, 0) / rated.length,
+        best: [...rated].sort((a, b) => b.avg - a.avg || b.n - a.n)[0],
+      };
+    }
+  }
+
   const sorted = [...u.rows].sort((a, b) => new Date(a.drunk_at) - new Date(b.drunk_at));
   return {
+    g,
     year, empty: false, name: state.me.username, color: state.me.color,
     count: u.count, liters: u.count * LITERS, spent: u.spent, avg: u.spent / u.count,
     rank, activeCount, top3: s.ranking.filter((x) => x.count > 0).slice(0, 3),
@@ -1456,6 +1616,11 @@ function wrappedSlides(w) {
     <p class="w-kicker">Dein Foto des Jahres</p>
     <img class="w-photo" src="${esc(photoUrl(w.bestPhoto.photo_path))}" alt="">
     <p class="w-text">${w.bestPhoto.cheers ? `<b>${w.bestPhoto.cheers}× Sláinte</b> · ` : ''}${fmtShortDate(w.bestPhoto.drunk_at)}${w.bestPhoto.pub_id ? ` · ${esc(pubName(w.bestPhoto.pub_id))}` : ''}</p>` });
+  if (w.g) slides.push({ bg: 'cream', html: `
+    <p class="w-kicker">Split the G</p>
+    <p class="w-big">${fmtScore(w.g.avg)}<span class="w-star">★</span></p>
+    <p class="w-text">Im Schnitt bei <b>${w.g.photos}</b> bewerteten ${w.g.photos === 1 ? 'Foto' : 'Fotos'} – ${G_LABELS[Math.min(5, Math.max(1, Math.floor(w.g.avg + 0.25)))].toLowerCase()}.</p>
+    <div class="w-gbest"><img src="${esc(photoUrl(w.g.best.photo_path))}" alt=""><span>Dein bester Split<b>★ ${fmtScore(w.g.best.avg)}</b>${fmtShortDate(w.g.best.drunk_at)}</span></div>` });
   slides.push({ bg: 'gold', html: `
     <p class="w-kicker">Die ganze Crew</p>
     <p class="w-big">${fmtNum(w.crew.total)}</p>
@@ -1608,8 +1773,11 @@ async function renderWrappedImage(w) {
     g.fillStyle = cream; g.font = `700 50px ${serif}`; g.fillText(value, W / 2, y + 62, W - 160);
     y += 135;
   };
-  if (w.topPub) line('Stammlokal', pubName(w.topPub[0]));
-  if (w.buddy) line('Guinness-Buddy', prof(w.buddy.id).username);
+  const lines = [];
+  if (w.topPub) lines.push(['Stammlokal', pubName(w.topPub[0])]);
+  if (w.buddy) lines.push(['Guinness-Buddy', prof(w.buddy.id).username]);
+  if (w.g) lines.push(['Split the G', `Ø ${fmtScore(w.g.avg)} ★`]);
+  lines.slice(0, 2).forEach(([a, b]) => line(a, b));
 
   g.fillStyle = gold; g.font = `800 56px ${serif}`;
   g.fillText('Sláinte!', W / 2, H - 70);

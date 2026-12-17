@@ -458,3 +458,30 @@ body.no-scroll { overflow: hidden; }
 .w-actions .btn svg { width: 18px; height: 18px; }
 .w-actions .btn.ghost { color: var(--cream); border-color: rgba(239, 227, 200, 0.25); }
 h3 .small { font: 500 12px var(--body); }
+
+/* Split the G */
+.gsplit { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.g-label { font: 600 12px var(--body); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.g-stars { display: inline-flex; gap: 0; }
+.g-star {
+  appearance: none; border: 0; background: none; cursor: pointer; padding: 4px 3px;
+  font-size: 22px; line-height: 1; color: rgba(239, 227, 200, 0.18); transition: transform 0.1s, color 0.15s;
+  touch-action: manipulation;
+}
+.g-star.on { color: var(--gold); }
+.g-star:active { transform: scale(1.25); }
+.g-avg { margin-left: auto; font-size: 13px; color: var(--muted); white-space: nowrap; }
+.g-avg b { color: var(--cream); font-weight: 600; }
+.g-self { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.g-self .g-star { font-size: 28px; padding: 2px 4px; }
+.g-best { display: flex; align-items: center; gap: 14px; padding: 4px 0 12px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.g-best img { width: 72px; height: 72px; object-fit: cover; border-radius: 14px; flex: none; background: #000; }
+.g-best div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.g-best b { font: 700 18px var(--display); color: var(--cream); }
+.g-score { color: var(--gold2); font-weight: 600; }
+.g-board b { font-size: 18px; }
+.w-star { font-size: 0.5em; vertical-align: 0.55em; margin-left: 6px; }
+.w-gbest { display: flex; align-items: center; gap: 14px; margin-top: 22px; }
+.w-gbest img { width: 92px; height: 92px; object-fit: cover; border-radius: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); }
+.w-gbest span { display: flex; flex-direction: column; font: 500 14px var(--body); opacity: 0.85; }
+.w-gbest b { font: 800 26px var(--display); }

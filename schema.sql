@@ -193,3 +193,40 @@ begin
     alter publication supabase_realtime add table public.cheers;
   end if;
 end $$;
+
+
+-- ---------- Split the G: Bewertung der Fotos (1–5) ----------
+create table if not exists public.g_ratings (
+  pint_id    bigint not null references public.pints (id) on delete cascade,
+  user_id    uuid   not null default auth.uid() references public.profiles (id) on delete cascade,
+  score      smallint not null check (score between 1 and 5),
+  created_at timestamptz not null default now(),
+  primary key (pint_id, user_id)
+);
+alter table public.g_ratings enable row level security;
+
+drop policy if exists "g_ratings_select" on public.g_ratings;
+create policy "g_ratings_select" on public.g_ratings for select to authenticated
+  using (public.is_member());
+
+drop policy if exists "g_ratings_insert_own" on public.g_ratings;
+create policy "g_ratings_insert_own" on public.g_ratings for insert to authenticated
+  with check (
+    user_id = auth.uid() and public.is_member()
+    and exists (select 1 from public.pints p where p.id = pint_id and p.photo_path is not null)
+  );
+
+drop policy if exists "g_ratings_update_own" on public.g_ratings;
+create policy "g_ratings_update_own" on public.g_ratings for update to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+drop policy if exists "g_ratings_delete_own" on public.g_ratings;
+create policy "g_ratings_delete_own" on public.g_ratings for delete to authenticated
+  using (user_id = auth.uid());
+
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'g_ratings') then
+    alter publication supabase_realtime add table public.g_ratings;
+  end if;
+end $$;
