@@ -670,7 +670,7 @@ function openPubPicker({ title = 'Wo bist du?', selectedId = null, onSelect }) {
         <button class="pub-opt add" data-new>${offline ? 'Neue Pubs brauchen Verbindung' : `+ „${esc($q.value.trim())}“ anlegen`}</button>
         ${hasGeo && !offline ? '<label class="check"><input type="checkbox" name="geo" checked> Mein aktueller Standort ist der Pub</label>' : ''}
       </li>` : ''}
-      ${all.map(({ p, d }) => `<li><button class="pub-opt ${p.id === selectedId ? 'on' : ''}" data-id="${p.id}">${ICON.pin}<span>${esc(p.name)}</span>${d != null ? `<small>${fmtDist(d)}</small>` : ''}</button></li>`).join('')}
+      ${all.map(({ p, d }) => `<li class="pub-row"><button class="pub-opt ${p.id === selectedId ? 'on' : ''}" data-id="${p.id}">${ICON.pin}<span>${esc(p.name)}</span>${d != null ? `<small>${fmtDist(d)}</small>` : hasLoc(p) ? '' : '<small>kein Standort</small>'}</button><a class="pub-info" href="#/pub/${p.id}" data-close aria-label="Pub-Seite von ${esc(p.name)}">›</a></li>`).join('')}
       ${!q ? `<li><button class="pub-opt none ${!selectedId ? 'on' : ''}" data-none>Kein Pub</button></li>` : ''}
       ${!all.length && !q ? '<li class="muted small">Noch keine Pubs – tipp oben den Namen ein.</li>' : ''}`;
   };
@@ -722,7 +722,30 @@ function openPubPicker({ title = 'Wo bist du?', selectedId = null, onSelect }) {
 // Vorschlag „Bist du im …?“ – nur wenn der Standort schon freigegeben ist
 async function suggestPub(alive) {
   const slot = document.getElementById('pub-suggest');
-  if (!slot || currentPub() || !hasGeo || navigator.onLine === false) return;
+  if (!slot || !hasGeo || navigator.onLine === false) return;
+  const cur = currentPub();
+  if (cur) {
+    // gewählter Pub ohne Standort: anbieten, ihn jetzt zu speichern
+    const pub = state.pubs.get(cur);
+    if (!pub || hasLoc(pub) || lsGet('pub-loc-off') === `${cur}:${dayKey(new Date())}`) return;
+    slot.innerHTML = `<div class="card suggest">
+      <span class="attach-icon">${ICON.pin}</span>
+      <span class="sg-text"><b>${esc(pub.name)}</b> hat noch keinen Standort.<small>Jetzt speichern, dann erkennt die App den Pub automatisch.</small></span>
+      <button class="btn primary sm" id="sg-save">Speichern</button>
+      <button class="icon-btn" id="sg-no" aria-label="Später">${ICON.close}</button>
+    </div>`;
+    slot.querySelector('#sg-save').onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const pos = await getPosition({ maximumAge: 0 });
+        await updatePub(cur, { lat: pos.lat, lng: pos.lng });
+        toast(`📍 Standort für ${pub.name} gespeichert`);
+        slot.innerHTML = '';
+      } catch (err) { e.currentTarget.disabled = false; fail(err); }
+    };
+    slot.querySelector('#sg-no').onclick = () => { lsSet('pub-loc-off', `${cur}:${dayKey(new Date())}`); slot.innerHTML = ''; };
+    return;
+  }
   if (![...state.pubs.values()].some(hasLoc)) return;
   if (lsGet('pub-suggest-off') === dayKey(new Date())) return;
   if ((await geoPermission()) !== 'granted') return;
@@ -1520,6 +1543,25 @@ async function viewStats(alive) {
 
   const fact = (label, value, sub = '') => `<li><span class="muted small">${label}</span><b>${value}</b>${sub ? `<span class="muted small">${sub}</span>` : ''}</li>`;
 
+  // Pubs: alle der Runde, auch ohne Guinness in diesem Jahr
+  const pubStats = new Map(s.pubList.map((p) => [p.id, p]));
+  const allPubs = [...state.pubs.values()]
+    .map((p) => ({ pub: p, st: pubStats.get(p.id) }))
+    .sort((a, b) => (b.st?.count || 0) - (a.st?.count || 0) || a.pub.name.localeCompare(b.pub.name, 'de'));
+  const pubsCard = allPubs.length ? `
+      <section class="card">
+        <h3>Pubs <span class="muted small">${s.untagged ? `${s.untagged} ohne Pub` : ''}</span></h3>
+        ${allPubs.some(({ pub }) => hasLoc(pub)) ? '<div class="map" id="pubs-map"></div>' : ''}
+        <ul class="pubstats">${allPubs.slice(0, 12).map(({ pub, st }) => {
+          const fav = st ? [...st.users.entries()].sort((a, b) => b[1] - a[1])[0] : null;
+          return `<li data-href="#/pub/${pub.id}" class="${st ? '' : 'zero'}">
+            <span class="pub-main"><span class="name">${esc(pub.name)}${hasLoc(pub) ? '' : ' <small class="muted">· kein Standort</small>'}</span>
+              <span class="bar"><i style="width:${st ? (st.count / topPub) * 100 : 0}%"></i></span>
+              <small class="muted">${st ? `Ø ${fmtEur(st.spent / st.count)} · am öftesten ${esc(prof(fav[0]).username)}` : `noch kein Guinness in ${y}`}</small></span>
+            <b>${st?.count || 0}</b><span class="chev">›</span></li>`;
+        }).join('')}</ul>
+      </section>` : '';
+
   $view.innerHTML = `
     <section class="stats">
       <div class="yearnav">
@@ -1542,7 +1584,7 @@ async function viewStats(alive) {
         <div class="kpi"><b>${s.total ? fmtEur(s.spent / s.total) : '–'}</b><span>Ø pro Guinness</span></div>
       </div>
 
-      ${s.total === 0 ? `<div class="empty">${pintSvg('big')}<p>In ${y} wurde noch kein Guinness eingetragen.</p></div>` : `
+      ${s.total === 0 ? `<div class="empty">${pintSvg('big')}<p>In ${y} wurde noch kein Guinness eingetragen.</p></div>${pubsCard}` : `
       <section class="card">
         <h3>Rangliste</h3>
         <ol class="ranking">${ranked.map((u) => {
@@ -1558,19 +1600,7 @@ async function viewStats(alive) {
         ${projection}
       </section>
 
-      ${s.pubList.length ? `
-      <section class="card">
-        <h3>Pubs <span class="muted small">${s.untagged ? `${s.untagged} ohne Pub` : ''}</span></h3>
-        ${s.pubList.some((p) => hasLoc(state.pubs.get(p.id))) ? '<div class="map" id="pubs-map"></div>' : ''}
-        <ul class="pubstats">${s.pubList.slice(0, 8).map((p) => {
-          const fav = [...p.users.entries()].sort((a, b) => b[1] - a[1])[0];
-          return `<li data-href="#/pub/${p.id}">
-            <span class="pub-main"><span class="name">${esc(pubName(p.id))}</span>
-              <span class="bar"><i style="width:${(p.count / topPub) * 100}%"></i></span>
-              <small class="muted">Ø ${fmtEur(p.spent / p.count)} · am öftesten ${esc(prof(fav[0]).username)}</small></span>
-            <b>${p.count}</b></li>`;
-        }).join('')}</ul>
-      </section>` : ''}
+      ${pubsCard}
 
       ${g.list.length ? `
       <section class="card">
@@ -1635,7 +1665,7 @@ async function viewStats(alive) {
   const $pm = document.getElementById('pubs-map');
   if ($pm) {
     const top = s.pubList[0]?.id;
-    renderMap($pm, s.pubList.map((p) => ({ ...state.pubs.get(p.id), count: p.count, hot: p.id === top, href: `#/pub/${p.id}` })).filter(hasLoc));
+    renderMap($pm, allPubs.filter(({ pub }) => hasLoc(pub)).map(({ pub, st }) => ({ ...pub, count: st?.count || 0, hot: pub.id === top, href: `#/pub/${pub.id}` })));
   }
   document.getElementById('wrapped')?.addEventListener('click', () => openWrapped(y, rows));
 }

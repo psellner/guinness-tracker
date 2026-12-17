@@ -534,3 +534,12 @@ h3 .small { font: 500 12px var(--body); }
 /* OSM-Kacheln dunkel einfärben, passend zum Design */
 .map .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.82) contrast(0.92) saturate(0.55); }
 .map .leaflet-container, .map.leaflet-container { background: #1a1714; }
+.pub-row { display: flex; gap: 6px; align-items: stretch; }
+.pub-row .pub-opt { flex: 1; min-width: 0; }
+.pub-opt span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pub-info {
+  display: grid; place-items: center; width: 46px; flex: none; border-radius: 12px; text-decoration: none;
+  border: 1px solid var(--line); background: var(--bg2); color: var(--muted); font: 600 22px var(--body);
+}
+.pubstats li.zero { opacity: 0.6; }
+.pubstats .chev { color: var(--muted); font-size: 20px; margin-left: -4px; }
