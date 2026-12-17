@@ -307,6 +307,8 @@ function startLive() {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'pints' }, (p) => onPintChange(p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'cheers' }, (p) => state.feedHook?.('cheer', p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'g_ratings' }, (p) => state.feedHook?.('rating', p))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'photo_comments' }, (p) => { state.feedHook?.('comment', p); state.commentHook?.(p); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'super_downvotes' }, (p) => state.feedHook?.('downvote', p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'meetups' }, (p) => onMeetupChange('meetups', p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'meetup_options' }, (p) => onMeetupChange('meetup_options', p))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'meetup_votes' }, (p) => onMeetupChange('meetup_votes', p))
@@ -1269,13 +1271,119 @@ function postHtml(p) {
       <div class="photo" data-act="photo">
         <img src="${esc(photoUrl(p.photo_path))}" loading="lazy" decoding="async" alt="Guinness von ${esc(u.username)}">
         <span class="burst">🍻</span>
+        <span class="burst dv-burst">💩</span>
+        ${downvoteStamp(p)}
       </div>
       <footer>
         ${gRow(p)}
-        ${cheerBtn(p)}
+        <div class="post-actions">${cheerBtn(p)}${commentBtn(p)}${downvoteBtn(p)}</div>
         ${p.caption ? `<p class="caption"><b>${esc(u.username)}</b> ${esc(p.caption)}</p>` : ''}
+        ${commentPreview(p)}
       </footer>
     </article>`;
+}
+
+function commentBtn(p) {
+  return `<button class="cheer comment-btn" data-act="comments">💬 <span>Kommentieren</span>${p.comments.length ? `<b>${p.comments.length}</b>` : ''}</button>`;
+}
+
+function commentLine(c, { full = false, canDelete = false } = {}) {
+  const u = prof(c.user_id);
+  return `<li class="cmt" data-cid="${c.id}">
+    ${full ? avatar(u, 'sm') : ''}
+    <div class="cmt-body"><p><b>${esc(u.username)}</b> ${esc(c.body)}</p>${full ? `<small class="muted">${esc(ago(c.created_at))}</small>` : ''}</div>
+    ${canDelete ? `<button class="icon-btn cmt-del" data-del-cmt="${c.id}" aria-label="Kommentar löschen">${ICON.close}</button>` : ''}
+  </li>`;
+}
+
+function commentPreview(p) {
+  const n = p.comments.length;
+  if (!n) return '<div class="cmt-preview"></div>';
+  const last = p.comments.slice(-2);
+  return `<div class="cmt-preview">
+    ${n > 2 ? `<button class="link cmt-all" data-act="comments">Alle ${n} Kommentare anzeigen</button>` : ''}
+    <ul class="cmt-list" data-act="comments">${last.map((c) => commentLine(c)).join('')}</ul>
+  </div>`;
+}
+
+// Kommentare als Sheet: Liste + Eingabe, live aktualisiert
+function openComments(p, onChange) {
+  const owner = p.user_id === state.me.id;
+  const m = openModal(`
+    <div class="cmt-sheet">
+      <div class="cmt-head"><img src="${esc(photoUrl(p.photo_path))}" alt=""><div><b>${esc(prof(p.user_id).username)}</b><small class="muted">${esc(ago(p.drunk_at))}${p.caption ? ` · ${esc(p.caption)}` : ''}</small></div>
+        <button class="icon-btn" data-close aria-label="Schließen">${ICON.close}</button></div>
+      <ul class="cmt-full" id="cmt-full"></ul>
+      <form class="cmt-form" id="cmt-form">
+        ${avatar(state.me, 'sm')}
+        <input name="body" maxlength="500" placeholder="Kommentar schreiben …" autocomplete="off" enterkeyhint="send">
+        <button class="btn primary sm" id="cmt-send">Senden</button>
+      </form>
+    </div>`, { cls: 'cmt-modal', onClose: () => { state.commentHook = null; } });
+
+  const $list = m.el.querySelector('#cmt-full');
+  const form = m.el.querySelector('#cmt-form');
+  const paint = () => {
+    $list.innerHTML = p.comments.length
+      ? p.comments.map((c) => commentLine(c, { full: true, canDelete: c.user_id === state.me.id || owner })).join('')
+      : '<li class="muted small cmt-empty">Noch keine Kommentare. Schreib den ersten!</li>';
+    $list.scrollTop = $list.scrollHeight;
+    onChange();
+  };
+  paint();
+  setTimeout(() => form.body.focus(), 300);
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = form.body.value.trim();
+    if (!body) return;
+    const btn = m.el.querySelector('#cmt-send');
+    btn.disabled = true;
+    state.lastLocalWrite = Date.now();
+    const { data, error } = await sb.from('photo_comments').insert({ pint_id: p.id, user_id: state.me.id, body }).select().single();
+    btn.disabled = false;
+    if (error) return fail(error);
+    form.body.value = '';
+    if (!p.comments.some((c) => c.id === data.id)) p.comments.push(data);
+    paint();
+  };
+
+  $list.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-del-cmt]');
+    if (!b || !confirm('Kommentar löschen?')) return;
+    const id = Number(b.dataset.delCmt);
+    const { error } = await sb.from('photo_comments').delete().eq('id', id);
+    if (error) return fail(error);
+    p.comments = p.comments.filter((c) => c.id !== id);
+    paint();
+  });
+
+  // Live: neue/gelöschte Kommentare anderer
+  // (der Feed-Hook hat den Kommentar evtl. schon in p.comments eingetragen – hier nur sicherstellen & neu zeichnen)
+  state.commentHook = ({ eventType, new: n, old: o }) => {
+    if (eventType === 'INSERT' && n?.pint_id === p.id) {
+      if (!p.comments.some((x) => x.id === n.id)) p.comments.push(n);
+      ensureKnown([n]).then(paint);
+    }
+    if (eventType === 'DELETE' && o?.id) { p.comments = p.comments.filter((x) => x.id !== o.id); paint(); }
+  };
+}
+
+// Super-Downvote: einer pro Person und Tag
+const todayStart = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
+const downvoteLeft = () => !state.myLastDownvote || new Date(state.myLastDownvote.created_at) < todayStart();
+function downvoteBtn(p) {
+  const own = p.user_id === state.me.id;
+  const mine = p.downvotes.some((d) => d.user_id === state.me.id);
+  const n = p.downvotes.length;
+  if (own && !n) return '';
+  const names = p.downvotes.map((d) => prof(d.user_id).username).join(', ');
+  return `<button class="cheer dv-btn ${mine ? 'on' : ''} ${!own && !mine && !downvoteLeft() ? 'used' : ''}" data-act="downvote" title="${esc(names || 'Super-Downvote – einer pro Tag')}" aria-label="Super-Downvote">💩${n ? `<b>${n}</b>` : ''}</button>`;
+}
+function downvoteStamp(p) {
+  if (!p.downvotes.length) return '';
+  const names = p.downvotes.map((d) => esc(prof(d.user_id).username)).join(', ');
+  return `<span class="dv-stamp" title="Super-Downvote von ${names}"><b>💩 Super-Downvote</b><small>von ${names}</small></span>`;
 }
 
 function cheerBtn(p) {
@@ -1312,16 +1420,30 @@ async function viewFeed(alive) {
     if (error) throw error;
     let cheers = [];
     let ratings = [];
+    let comments = [];
+    let downvotes = [];
+    if (!offset) {
+      const { data: last } = await sb.from('super_downvotes').select('pint_id, created_at').eq('user_id', state.me.id)
+        .order('created_at', { ascending: false }).limit(1);
+      state.myLastDownvote = last?.[0] || null;
+    }
     if (data.length) {
-      const [r, rt] = await Promise.all([
-        sb.from('cheers').select('pint_id, user_id').in('pint_id', data.map((p) => p.id)),
-        fetchRatings(data.map((p) => p.id)),
+      const ids = data.map((p) => p.id);
+      const [r, rt, cm, dv] = await Promise.all([
+        sb.from('cheers').select('pint_id, user_id').in('pint_id', ids),
+        fetchRatings(ids),
+        sb.from('photo_comments').select('id, pint_id, user_id, body, created_at').in('pint_id', ids).order('created_at'),
+        sb.from('super_downvotes').select('pint_id, user_id, created_at').in('pint_id', ids),
       ]);
       if (r.error) throw r.error;
+      if (cm.error) throw cm.error;
+      if (dv.error) throw dv.error;
+      downvotes = dv.data;
       cheers = r.data;
       ratings = rt;
+      comments = cm.data;
     }
-    await ensureKnown([...data, ...cheers]);
+    await ensureKnown([...data, ...cheers, ...comments]);
     if (!alive()) return;
     if (!offset && !data.length) {
       $posts.innerHTML = `<div class="empty">${pintSvg('big')}<p>Noch keine Fotos.<br>Das erste Guinness-Foto gehört dir.</p></div>`;
@@ -1329,6 +1451,8 @@ async function viewFeed(alive) {
     for (const p of data) {
       p.cheers = cheers.filter((c) => c.pint_id === p.id).map((c) => c.user_id);
       p.ratings = ratings.filter((r) => r.pint_id === p.id).map(({ user_id, score }) => ({ user_id, score }));
+      p.comments = comments.filter((c) => c.pint_id === p.id);
+      p.downvotes = downvotes.filter((d) => d.pint_id === p.id);
       byId.set(p.id, p);
       $posts.insertAdjacentHTML('beforeend', postHtml(p));
     }
@@ -1360,6 +1484,54 @@ async function viewFeed(alive) {
     try { await saveRating(p.id, score); } catch (e) { p.ratings = before; paintG(p); fail(e); }
   }
 
+  const paintComments = (p) => {
+    const art = $posts.querySelector(`.post[data-id="${p.id}"]`);
+    if (!art) return;
+    art.querySelector('.comment-btn').outerHTML = commentBtn(p);
+    art.querySelector('.cmt-preview').outerHTML = commentPreview(p);
+  };
+
+  const paintDownvotes = (p) => {
+    const art = $posts.querySelector(`.post[data-id="${p.id}"]`);
+    if (!art) return;
+    const btn = art.querySelector('.dv-btn');
+    const html = downvoteBtn(p);
+    if (btn) btn.outerHTML = html || '';
+    else if (html) art.querySelector('.post-actions').insertAdjacentHTML('beforeend', html);
+    art.querySelector('.dv-stamp')?.remove();
+    art.querySelector('.photo').insertAdjacentHTML('beforeend', downvoteStamp(p));
+  };
+  // Nach Vergabe ändert sich, ob man heute noch kann -> alle Buttons auffrischen
+  const paintAllDownvotes = () => { for (const p of byId.values()) paintDownvotes(p); };
+
+  async function superDownvote(p, art) {
+    if (p.user_id === state.me.id) return toast('Für eigene Fotos gibt’s keinen Super-Downvote 😉');
+    const mine = p.downvotes.find((d) => d.user_id === state.me.id);
+    if (mine) {
+      if (!confirm('Super-Downvote zurücknehmen?')) return;
+      state.lastLocalWrite = Date.now();
+      const { error } = await sb.from('super_downvotes').delete().eq('pint_id', p.id).eq('user_id', state.me.id);
+      if (error) return fail(error);
+      p.downvotes = p.downvotes.filter((d) => d.user_id !== state.me.id);
+      if (state.myLastDownvote?.pint_id === p.id) state.myLastDownvote = null;
+      paintAllDownvotes();
+      return toast(new Date(mine.created_at) >= todayStart() ? 'Zurückgenommen – du hast heute wieder einen 💩' : 'Zurückgenommen');
+    }
+    if (!downvoteLeft()) return toast('Dein Super-Downvote für heute ist schon weg – morgen gibt’s einen neuen 💩', { kind: 'error' });
+    if (!confirm(`💩 Super-Downvote für das Foto von ${prof(p.user_id).username}?\nDu hast nur einen pro Tag.`)) return;
+    state.lastLocalWrite = Date.now();
+    const { data, error } = await sb.from('super_downvotes').insert({ pint_id: p.id, user_id: state.me.id }).select().single();
+    if (error) return fail(/row-level/i.test(error.message) ? new Error('Heute schon vergeben – morgen gibt’s einen neuen 💩') : error);
+    p.downvotes.push(data);
+    state.myLastDownvote = data;
+    paintAllDownvotes();
+    const burst = art.querySelector('.dv-burst');
+    burst.classList.remove('go'); void burst.offsetWidth; burst.classList.add('go');
+    art.classList.remove('shake'); void art.offsetWidth; art.classList.add('shake');
+    navigator.vibrate?.([60, 40, 120]);
+    toast('💩 Super-Downvote verteilt!');
+  }
+
   const paintCheers = (p) => {
     const art = $posts.querySelector(`.post[data-id="${p.id}"]`);
     if (art) art.querySelector('.cheer').outerHTML = cheerBtn(p);
@@ -1371,6 +1543,32 @@ async function viewFeed(alive) {
       const { eventType, rec } = payload;
       if ((eventType === 'INSERT' || eventType === 'UPDATE') && rec.photo_path && !byId.has(rec.id) && rec.user_id !== state.me.id) $newPosts.hidden = false;
       if (eventType === 'DELETE' && byId.has(rec.id)) { $posts.querySelector(`.post[data-id="${rec.id}"]`)?.remove(); byId.delete(rec.id); }
+      return;
+    }
+    if (kind === 'downvote') {
+      const { eventType, new: n, old: o } = payload;
+      const d = n && n.pint_id ? n : o;
+      const p = d && byId.get(d.pint_id);
+      if (!p || d.user_id === state.me.id) return;
+      p.downvotes = p.downvotes.filter((x) => x.user_id !== d.user_id);
+      if (eventType === 'INSERT') {
+        p.downvotes.push(n);
+        if (p.user_id === state.me.id) toast(`💩 ${prof(n.user_id).username} hat deinem Foto einen Super-Downvote verpasst!`);
+      }
+      return paintDownvotes(p);
+    }
+    if (kind === 'comment') {
+      const { eventType, new: n, old: o } = payload;
+      if (eventType === 'INSERT') {
+        const p = byId.get(n.pint_id);
+        if (!p || p.comments.some((c) => c.id === n.id)) return;
+        p.comments.push(n);
+        ensureKnown([n]).then(() => paintComments(p));
+      } else if (eventType === 'DELETE') {
+        for (const p of byId.values()) {
+          if (p.comments.some((c) => c.id === o.id)) { p.comments = p.comments.filter((c) => c.id !== o.id); paintComments(p); }
+        }
+      }
       return;
     }
     if (kind === 'rating') {
@@ -1418,6 +1616,8 @@ async function viewFeed(alive) {
     const act = actEl.dataset.act;
 
     if (act === 'cheer') return toggleCheer(p, art);
+    if (act === 'comments') return openComments(p, () => paintComments(p));
+    if (act === 'downvote') return superDownvote(p, art);
     if (act === 'rate') return rate(p, Number(actEl.dataset.v));
 
     if (act === 'photo') { // Doppeltipp = Sláinte
@@ -1565,10 +1765,13 @@ async function fetchYearRows(y) {
 async function viewStats(alive) {
   const y = state.statsYear;
   const nowY = new Date().getFullYear();
-  const [rows, firstRes, gRows] = await Promise.all([
+  const [rows, firstRes, gRows, dvRows] = await Promise.all([
     fetchYearRows(y),
     sb.from('pints').select('drunk_at').order('drunk_at', { ascending: true }).limit(1),
     fetchYearRatings(y),
+    fetchAll(() => sb.from('super_downvotes').select('pint_id, user_id, pints!inner(user_id, drunk_at)')
+      .gte('pints.drunk_at', new Date(y, 0, 1).toISOString()).lt('pints.drunk_at', new Date(y + 1, 0, 1).toISOString())
+      .order('pint_id').order('user_id')),
   ]);
   if (firstRes.error) throw firstRes.error;
   await ensureKnown(rows);
@@ -1582,6 +1785,9 @@ async function viewStats(alive) {
   const meCount = s.users.get(state.me.id)?.count || 0;
   const topPub = s.pubList[0]?.count || 0;
   const g = computeG(gRows);
+  const dvBy = new Map();
+  for (const d of dvRows) { const o = d.pints?.user_id; if (o) dvBy.set(o, (dvBy.get(o) || 0) + 1); }
+  const shame = [...dvBy.entries()].sort((a, b) => b[1] - a[1])[0];
 
   // Rang mit Gleichstand
   let lastCount = null, lastRank = 0;
@@ -1706,6 +1912,7 @@ async function viewStats(alive) {
           ${s.pubList[0] ? fact('Stammlokal', esc(pubName(s.pubList[0].id)), `${s.pubList[0].count} Guinness`) : ''}
           ${s.pricyPub ? fact('Teuerster Pub', esc(pubName(s.pricyPub.id)), `Ø ${fmtEur(s.pricyPub.spent / s.pricyPub.count)}`) : ''}
           ${s.photoKing ? fact('Foto-König:in', esc(prof(s.photoKing.id).username), `${s.photoKing.photos} Fotos`) : ''}
+          ${shame ? fact('Schandfleck 💩', esc(prof(shame[0]).username), `${shame[1]} Super-Downvote${shame[1] === 1 ? '' : 's'} kassiert`) : ''}
           ${g.board[0] ? fact('G-Meister:in', esc(prof(g.board[0].id).username), `Ø ${fmtScore(g.board[0].avg)} ★ bei ${g.board[0].photos} ${g.board[0].photos === 1 ? 'Foto' : 'Fotos'}`) : ''}
           ${s.bigSpender?.spent ? fact('Spendierhosen', esc(prof(s.bigSpender.id).username), `${fmtEurShort(s.bigSpender.spent)} ausgegeben`) : ''}
           ${s.priciest && Number(s.priciest.price) > 0 ? fact('Teuerstes Guinness', fmtEur(s.priciest.price), `${esc(prof(s.priciest.user_id).username)} · ${fmtShortDate(s.priciest.drunk_at)}`) : ''}
@@ -2058,6 +2265,8 @@ const NOTIFY_PREFS = [
   ['meetup_reminder', 'Erinnerung 3 Stunden vor dem Termin', true],
   ['meetup_nag', 'Nachfrage, wenn ich nach 24 h noch nicht abgestimmt habe', true],
   ['pub_live', '„… ist gerade im Pub“ (1× pro Abend & Pub)', true],
+  ['comment', 'Kommentare zu meinen Fotos (und wo ich mitkommentiert habe)', true],
+  ['downvote', 'Super-Downvote auf meine Fotos 💩', true],
   ['photo', 'Neue Fotos im Feed', false],
 ];
 const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && !!CFG.VAPID_PUBLIC_KEY;

@@ -9,6 +9,7 @@ const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SE
 
 const DEFAULT_PREFS: Record<string, boolean> = {
   meetup_new: true, meetup_fixed: true, meetup_reminder: true, meetup_nag: true, pub_live: true, photo: false,
+  comment: true, downvote: true,
 };
 const ROLLOVER_H = 6;          // ein Abend geht bis 6 Uhr früh
 const REMINDER_BEFORE_H = 3;   // Erinnerung so viele Stunden vor dem Termin
@@ -173,6 +174,39 @@ async function onPint(id: number, photoOnly = false) {
   return sent;
 }
 
+async function onComment(id: number) {
+  const { data: c } = await sb.from("photo_comments").select("id, pint_id, user_id, body").eq("id", id).maybeSingle();
+  if (!c) return 0;
+  if (!(await claim(`comment:${id}`))) return 0;
+  const { data: p } = await sb.from("pints").select("user_id").eq("id", c.pint_id).maybeSingle();
+  if (!p) return 0;
+  const { data: thread } = await sb.from("photo_comments").select("user_id").eq("pint_id", c.pint_id);
+  const all = await members();
+  const who = all.find((u) => u.id === c.user_id)?.username ?? "Jemand";
+  const text = c.body.length > 90 ? `${c.body.slice(0, 87)}…` : c.body;
+  const others = [...new Set((thread ?? []).map((t) => t.user_id))].filter((u) => u !== c.user_id && u !== p.user_id);
+  let sent = 0;
+  if (p.user_id !== c.user_id) {
+    sent += await send([p.user_id], "comment", { title: "💬 Kommentar zu deinem Foto", body: `${who}: „${text}“`, url: "#/feed", tag: `comment-${c.pint_id}` });
+  }
+  sent += await send(others, "comment", { title: "💬 Neuer Kommentar", body: `${who}: „${text}“`, url: "#/feed", tag: `comment-${c.pint_id}` });
+  return sent;
+}
+
+async function onDownvote(pintId: number, userId: string) {
+  if (!(await claim(`downvote:${pintId}:${userId}`))) return 0;
+  const { data: p } = await sb.from("pints").select("user_id").eq("id", pintId).maybeSingle();
+  if (!p || p.user_id === userId) return 0;
+  const all = await members();
+  const who = all.find((u) => u.id === userId)?.username ?? "Jemand";
+  return send([p.user_id], "downvote", {
+    title: "💩 Super-Downvote!",
+    body: `${who} hat deinem Guinness-Foto den Super-Downvote des Tages verpasst.`,
+    url: "#/feed",
+    tag: `downvote-${pintId}`,
+  });
+}
+
 async function onCron() {
   const tz = await zone();
   const now = Date.now();
@@ -224,7 +258,7 @@ async function onCron() {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "method" }, 405);
-  let body: { type?: string; id?: number } = {};
+  let body: { type?: string; id?: number; pint_id?: number; user_id?: string } = {};
   try { body = await req.json(); } catch { /* leer */ }
 
   try {
@@ -250,7 +284,9 @@ Deno.serve(async (req) => {
       case "pint": sent = await onPint(Number(body.id)); break;
       case "photo": sent = await onPint(Number(body.id), true); break;
       case "cron": sent = await onCron(); break;
-      case "selftest": sent = await send([String((body as { user_id?: string }).user_id)], "__test", { title: "Sláinte! 🍺", body: "Selbsttest", url: "#/me", tag: "test" }); break;
+      case "comment": sent = await onComment(Number(body.id)); break;
+      case "downvote": sent = await onDownvote(Number(body.pint_id), String(body.user_id)); break;
+      case "selftest": sent = await send([String(body.user_id)], "__test", { title: "Sláinte! 🍺", body: "Selbsttest", url: "#/me", tag: "test" }); break;
       case "ping": {
         await server();
         const { count } = await sb.from("push_subscriptions").select("id", { count: "exact", head: true });

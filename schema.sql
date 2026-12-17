@@ -337,3 +337,108 @@ begin
     end if;
   end loop;
 end $$;
+
+
+-- ---------- Kommentare bei Fotos ----------
+create table if not exists public.photo_comments (
+  id         bigint generated always as identity primary key,
+  pint_id    bigint not null references public.pints (id) on delete cascade,
+  user_id    uuid   not null default auth.uid() references public.profiles (id) on delete cascade,
+  body       text   not null check (char_length(trim(body)) between 1 and 500),
+  created_at timestamptz not null default now()
+);
+create index if not exists photo_comments_pint_idx on public.photo_comments (pint_id, created_at);
+alter table public.photo_comments enable row level security;
+
+drop policy if exists "comments_select" on public.photo_comments;
+create policy "comments_select" on public.photo_comments for select to authenticated using (public.is_member());
+
+drop policy if exists "comments_insert_own" on public.photo_comments;
+create policy "comments_insert_own" on public.photo_comments for insert to authenticated
+  with check (
+    user_id = auth.uid() and public.is_member()
+    and exists (select 1 from public.pints p where p.id = pint_id and p.photo_path is not null)
+  );
+
+-- löschen: wer kommentiert hat, oder wem das Foto gehört
+drop policy if exists "comments_delete" on public.photo_comments;
+create policy "comments_delete" on public.photo_comments for delete to authenticated
+  using (
+    user_id = auth.uid()
+    or exists (select 1 from public.pints p where p.id = pint_id and p.user_id = auth.uid())
+  );
+
+
+create or replace function public.trg_comments_push()
+returns trigger
+language plpgsql security definer set search_path = public
+as $$
+begin
+  perform public.push_notify(jsonb_build_object('type', 'comment', 'id', new.id));
+  return new;
+end;
+$$;
+revoke all on function public.trg_comments_push() from public, anon, authenticated;
+drop trigger if exists comments_push on public.photo_comments;
+create trigger comments_push after insert on public.photo_comments
+  for each row execute function public.trg_comments_push();
+
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'photo_comments') then
+    alter publication supabase_realtime add table public.photo_comments;
+  end if;
+end $$;
+
+
+-- ---------- Super-Downvote: einer pro Person und Tag, nicht für eigene Fotos ----------
+create table if not exists public.super_downvotes (
+  pint_id    bigint not null references public.pints (id) on delete cascade,
+  user_id    uuid   not null default auth.uid() references public.profiles (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (pint_id, user_id)
+);
+create index if not exists super_downvotes_user_idx on public.super_downvotes (user_id, created_at desc);
+alter table public.super_downvotes enable row level security;
+
+drop policy if exists "downvotes_select" on public.super_downvotes;
+create policy "downvotes_select" on public.super_downvotes for select to authenticated using (public.is_member());
+
+drop policy if exists "downvotes_insert_own" on public.super_downvotes;
+create policy "downvotes_insert_own" on public.super_downvotes for insert to authenticated
+  with check (
+    user_id = auth.uid() and public.is_member()
+    and exists (select 1 from public.pints p where p.id = pint_id and p.photo_path is not null and p.user_id <> auth.uid())
+    and not exists (
+      select 1 from public.super_downvotes s
+      where s.user_id = auth.uid()
+        and s.created_at >= (date_trunc('day', now() at time zone 'Europe/Vienna') at time zone 'Europe/Vienna')
+    )
+  );
+
+drop policy if exists "downvotes_delete_own" on public.super_downvotes;
+create policy "downvotes_delete_own" on public.super_downvotes for delete to authenticated using (user_id = auth.uid());
+
+create or replace function public.trg_downvotes_push()
+returns trigger
+language plpgsql security definer set search_path = public
+as $$
+begin
+  perform public.push_notify(jsonb_build_object('type', 'downvote', 'pint_id', new.pint_id, 'user_id', new.user_id));
+  return new;
+end;
+$$;
+revoke all on function public.trg_downvotes_push() from public, anon, authenticated;
+drop trigger if exists downvotes_push on public.super_downvotes;
+create trigger downvotes_push after insert on public.super_downvotes
+  for each row execute function public.trg_downvotes_push();
+
+alter table public.profiles alter column notify set default
+  '{"meetup_new": true, "meetup_fixed": true, "meetup_reminder": true, "meetup_nag": true, "pub_live": true, "photo": false, "comment": true, "downvote": true}'::jsonb;
+
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'super_downvotes') then
+    alter publication supabase_realtime add table public.super_downvotes;
+  end if;
+end $$;
